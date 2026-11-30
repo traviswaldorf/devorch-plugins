@@ -857,8 +857,11 @@ export const register: Register = (on, options) => {
       } catch {
         toggles = DEFAULT_TOGGLES // an unreadable store: both off (AC-8, AC-9 defaults)
       }
-      try {
-        await $.tool.register({
+      // Named steps, so a failure says which registration the host refused and why. It is logged to companion.log in
+      // the plugin data folder and toasted only when one retry a second later fails too: a plugin installed into a
+      // running session may be asked to register before the session is ready.
+      const registrations: [string, () => Promise<unknown>][] = [
+        ['tool companion', () => $.tool.register({
           name: 'companion',
           description:
             'The DevOrch companion mod. status {runId?}: the wake policy for the run in `wake` (effective "push": the ' +
@@ -880,14 +883,30 @@ export const register: Register = (on, options) => {
             },
             required: ['action'],
           },
-        })
-        await $.command.register({ name: 'devorch-watch', description: 'Watch a DevOrch run (no argument: list watched runs).', argumentHint: '[runId] [baseUrl]', immediate: true })
-        await $.command.register({ name: 'devorch-unwatch', description: 'Stop watching a DevOrch run.', argumentHint: '<runId|all>', immediate: true })
-        await $.command.register({ name: 'devorch-answer', description: 'Answer an open DevOrch blocker.', argumentHint: '<slug> <ref> <answer...>', immediate: true })
-        await $.command.register({ name: 'devorch-status', description: 'Show or set the DevOrch status view: the step timer and the debug strip.', argumentHint: '[timer|debug] [on|off]', immediate: true })
-      } catch {
-        $.ui.toast('Could not register the companion tool and commands')
+        })],
+        ['/devorch-watch', () => $.command.register({ name: 'devorch-watch', description: 'Watch a DevOrch run (no argument: list watched runs).', argumentHint: '[runId] [baseUrl]', immediate: true })],
+        ['/devorch-unwatch', () => $.command.register({ name: 'devorch-unwatch', description: 'Stop watching a DevOrch run.', argumentHint: '<runId|all>', immediate: true })],
+        ['/devorch-answer', () => $.command.register({ name: 'devorch-answer', description: 'Answer an open DevOrch blocker.', argumentHint: '<slug> <ref> <answer...>', immediate: true })],
+        ['/devorch-status', () => $.command.register({ name: 'devorch-status', description: 'Show or set the DevOrch status view: the step timer and the debug strip.', argumentHint: '[timer|debug] [on|off]', immediate: true })],
+      ]
+      let pending = registrations
+      for (let attempt = 1; attempt <= 2 && pending.length > 0; attempt++) {
+        if (attempt > 1) await $.clock.sleep(1_000).catch(() => {})
+        const failed: typeof registrations = []
+        for (const [step, run] of pending) {
+          try {
+            await run()
+            if (attempt > 1) log('-', 'register-retried-ok', { why: step })
+          } catch (error) {
+            const why = `${step} (attempt ${attempt}, mod ${modVersion}): ${error instanceof Error ? error.message : String(error)}`
+            log('-', 'register-failed', { why })
+            if (attempt === 2) $.ui.toast(`Could not register ${why}. Details: companion.log in the plugin data folder`)
+            failed.push([step, run])
+          }
+        }
+        pending = failed
       }
+      if (pending.length > 0) await flushLog()
       stopHookArmed = await $.fs.exists(`${cwd}/${STOP_HOOK_MARKER}`).catch(() => false)
       // The roster may already list VS Code (an IDE session); a later attach is caught by the session.attach hook.
       const surfaces: readonly string[] = await $.session.surfaces().catch(() => [])
