@@ -159,16 +159,40 @@ export interface LadderState {
   rung: Rung
   restarts: number
   reason: string
+  /** When (ms) the watch child last exited 79 (CLI updated) and was respawned for free; kept to the last 60 s. */
+  updates?: readonly number[]
 }
 
 export const MAX_RESTARTS = 3
 
-/** Exit codes from the CLI (`ExitCodes.cs`). */
-export const EXIT = { done: 0, auth: 77, notFound: 66, transport: 75 } as const
+/** Exit codes from the CLI (`ExitCodes.cs`). `cliUpdated` (79): `run watch` saw `devorch update` move the install's
+ * `current` to another version (DEV-167 A6) and stopped so it can be respawned through the launcher onto it. */
+export const EXIT = { done: 0, auth: 77, notFound: 66, transport: 75, cliUpdated: 79 } as const
 
-/** The next rung after the watch child exited with `exitCode` (null: it was killed or failed to start). */
-export function afterChildExit(state: LadderState, exitCode: number | null): LadderState {
+/** Free respawns after exit 79 allowed per window; the next one counts as an ordinary rung-2 restart (DEV-167 A6). */
+export const FREE_UPDATE_RESPAWNS = 2
+export const UPDATE_WINDOW_MS = 60_000
+
+/**
+ * The next rung after the watch child exited with `exitCode` (null: it was killed or failed to start). `now` (ms) only
+ * matters for exit 79: the CLI was updated, so the child is respawned at once onto the new version without counting a
+ * restart, at most `FREE_UPDATE_RESPAWNS` times per `UPDATE_WINDOW_MS`; beyond that 79 is an ordinary death, so a
+ * pointer that keeps moving can never respawn forever (bounded by `MAX_RESTARTS`).
+ */
+export function afterChildExit(state: LadderState, exitCode: number | null, now: number = 0): LadderState {
   if (exitCode === EXIT.done) return { ...state, reason: 'run finished' }
+  if (exitCode === EXIT.cliUpdated) {
+    const recent = (state.updates ?? []).filter((t) => now - t < UPDATE_WINDOW_MS)
+    if (recent.length < FREE_UPDATE_RESPAWNS)
+      return { ...state, updates: [...recent, now], reason: 'devorch was updated; restarting the watch on the new version' }
+    // Over the free budget: an ordinary death, with the window kept so the next 79 in it is counted too.
+    return { ...deathAfter(state, exitCode), updates: recent }
+  }
+  const next = deathAfter(state, exitCode)
+  return state.updates ? { ...next, updates: state.updates } : next
+}
+
+function deathAfter(state: LadderState, exitCode: number | null): LadderState {
   if (exitCode === EXIT.auth) return { rung: 4, restarts: state.restarts, reason: 'devorch is not signed in (exit 77)' }
   if (exitCode === EXIT.notFound) return { rung: 4, restarts: state.restarts, reason: 'run not found or server too old (exit 66)' }
   if (state.restarts < MAX_RESTARTS) return { rung: 2, restarts: state.restarts + 1, reason: `watch child exited (${exitCode ?? 'killed'}); restarting` }
@@ -191,17 +215,24 @@ export function afterHealthyChild(_state: LadderState): LadderState {
 export const MIN_CLI = '0.23.0'
 export const REQUIRED_FEATURES = ['run-watch', 'run-wait'] as const
 
-/** The npm upgrade that brings the CLI to the plugin's version (no version pin for a `0.0.0-dev` plugin build). */
+/** The npm upgrade that brings the CLI to the plugin's version (no version pin for a `0.0.0-dev` plugin build). Only
+ * for a CLI that predates `devorch update` (no `update` feature): that install has no launcher to update yet. */
 export function npmUpgrade(modVersion: string): string {
   return modVersion.startsWith('0.0.0') ? 'npm i -g dev-orchestrator-cli' : `npm i -g dev-orchestrator-cli@${modVersion}`
+}
+
+/** The upgrade command for a CLI older than the plugin: `devorch update` when the CLI has it (the `update` feature,
+ * DEV-167; it works with Claude Code sessions open), else the one-time npm upgrade that installs the launcher. */
+export function cliUpgrade(modVersion: string, cliFeatures: readonly string[] = []): string {
+  return cliFeatures.includes('update') ? 'devorch update' : npmUpgrade(modVersion)
 }
 
 /** `modVersion` is the plugin's own version: a too-old CLI's reason names the npm upgrade to it (AC-16). */
 export function cliSupports(versionJson: string | null, modVersion: string = '0.0.0-dev'): { ok: boolean; reason: string } {
   if (!versionJson) return { ok: false, reason: 'devorch CLI not found' }
-  const upgrade = `update: ${npmUpgrade(modVersion)}`
   try {
     const v = JSON.parse(versionJson) as { version?: string; features?: string[]; build?: unknown }
+    const upgrade = `update: ${cliUpgrade(modVersion, Array.isArray(v.features) ? v.features : [])}`
     const missing = REQUIRED_FEATURES.filter((f) => !(v.features ?? []).includes(f))
     if (missing.length > 0) return { ok: false, reason: `devorch CLI lacks ${missing.join(', ')} (need ${MIN_CLI}+; ${upgrade})` }
     if (v.build === 'dev') return { ok: true, reason: `devorch ${v.version} (dev build)` }

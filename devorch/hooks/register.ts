@@ -7,7 +7,8 @@ import {
 } from './core.ts'
 import {
   HEAL_MS, LOG_MAX_BYTES, NO_CLAIM, WAKE_EXPIRY_MS, afterClaimed, afterHandback, afterPoll, afterPositionLine,
-  afterWakeClaimed, afterWakeExpired, afterWakeSubmitted, afterWatchExit, clearsPendingOnTurnStart, isInstructionId,
+  afterWakeClaimed, afterWakeExpired, afterWakeSubmitted, afterWatchExit, clearsPendingOnTurnStart, isFreeUpdateRespawn,
+  isInstructionId,
   answerStdinArgv, canWatch, configGetArgv, dedupe, handBackWake, health, isBaseUrl, logLine, modWakes, nextSettings,
   parseConfigView, parseUnwatchArgs, parseWatchArgs, pollTimeoutMs, resolveExe, respawnDelayMs, restoreWatched, runStatus,
   SETTINGS_DEBOUNCE_MS, SETTINGS_POLL_MS, settingsHint, settingsSignature, terminalAction, tokenOf, UNRESOLVED,
@@ -451,9 +452,11 @@ export const register: Register = (on, options) => {
     }
 
     async function superviseWatch(run: Run): Promise<void> {
-      const exe = cli.exe
-      if (!exe) return offline(run)
+      if (!cli.exe) return offline(run)
       while (!run.stopped && (run.ladder.rung === 1 || run.ladder.rung === 2)) {
+        // Read per spawn: a re-handshake after exit 79 may have resolved a different executable.
+        const exe = cli.exe
+        if (!exe) return offline(run)
         const heal = $.clock.after(HEAL_MS, () => setLadder(run, afterHealthyChild(run.ladder)))
         let code: number | null = null
         try {
@@ -485,7 +488,15 @@ export const register: Register = (on, options) => {
           await unwatch(run.entry.runId)
           return
         }
-        setLadder(run, afterWatchExit(run.ladder, code))
+        const before = run.ladder
+        setLadder(run, afterWatchExit(before, code, now()))
+        if (isFreeUpdateRespawn(before, run.ladder, code)) {
+          // DEV-167 A6: devorch was updated. Re-handshake (version, features, band), then respawn at once through the
+          // launcher, which now runs the new version; --since keeps the position (run.lastToken).
+          await handshake()
+          if (!cli.ok) return offline(run)
+          continue
+        }
         if (run.ladder.rung === 2) await $.clock.sleep(respawnDelayMs(run.ladder.restarts)).catch(() => {})
       }
       if (run.stopped) return
@@ -733,12 +744,15 @@ export const register: Register = (on, options) => {
     }
 
     async function handshake(): Promise<void> {
-      // AC-15: DEVORCH_EXE -> userConfig.devorchExe -> PATH (absolute; an npm .cmd hit maps to the exe behind it).
+      // AC-15 + DEV-167: DEVORCH_EXE -> userConfig.devorchExe -> the install launcher (<home>/.devorch/bin) -> PATH
+      // (absolute; an npm .cmd hit maps to the exe behind it only for a pre-launcher install).
       const windows = await $.session.info().then((i) => i.platform === 'windows').catch(() => false)
       const resolved = await resolveExe(
         {
           env: (await $.env.get('DEVORCH_EXE')) ?? undefined,
           userConfig: options?.devorchExe,
+          home: (await $.env.get(windows ? 'USERPROFILE' : 'HOME')) ?? undefined,
+          installDir: (await $.env.get('DEVORCH_INSTALL_DIR')) ?? undefined,
           path: (await $.env.get('PATH')) ?? undefined,
           pathext: (await $.env.get('PATHEXT')) ?? undefined,
           windows,

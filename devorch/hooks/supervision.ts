@@ -10,7 +10,7 @@
  */
 
 import {
-  EXIT, MAX_RESTARTS, SETTLE_MS, afterChildExit, answerArgv, compareVersions, isOwnLease, npmUpgrade, positionOf,
+  EXIT, MAX_RESTARTS, SETTLE_MS, afterChildExit, answerArgv, cliUpgrade, compareVersions, isOwnLease, positionOf,
   type LadderState, type PlatformEventEnvelope, type Rung, type RunPositionData,
 } from './core.ts'
 import type { SlugState, ViewToggles } from './status-compose.ts'
@@ -104,16 +104,22 @@ export function isRunId(value: unknown): value is string {
 // ---- exit codes (D5, R12) ------------------------------------------------------------------------------------
 
 /** The exit codes the CLI documents for `run watch` / `run wait` (`core.EXIT` plus 1 for an unexpected failure). */
-export const KNOWN_EXITS: readonly number[] = [EXIT.done, 1, EXIT.notFound, EXIT.transport, EXIT.auth]
+export const KNOWN_EXITS: readonly number[] = [EXIT.done, 1, EXIT.notFound, EXIT.transport, EXIT.auth, EXIT.cliUpdated]
 
 /**
  * The next rung after the watch child ended (rungs 1-2). Wraps `core.afterChildExit` with the one rule core lacks:
  * an exit code outside the documented set (a Cocona usage error such as 64 or 129) is a bad argv, so it goes
  * straight to rung 4 and never cycles through rungs 2 and 3. A kill (null) counts as an ordinary death.
  */
-export function afterWatchExit(state: LadderState, exitCode: number | null): LadderState {
+export function afterWatchExit(state: LadderState, exitCode: number | null, now: number = 0): LadderState {
   if (exitCode !== null && !KNOWN_EXITS.includes(exitCode)) return { rung: 4, restarts: state.restarts, reason: `CLI usage error (exit ${exitCode})` }
-  return afterChildExit(state, exitCode)
+  return afterChildExit(state, exitCode, now)
+}
+
+/** Exit 79 that `afterWatchExit` turned into a free respawn: re-handshake (the band shows the new version) and spawn
+ * again at once, with no backoff and no restart counted (DEV-167 A6). */
+export function isFreeUpdateRespawn(before: LadderState, after: LadderState, exitCode: number | null): boolean {
+  return exitCode === EXIT.cliUpdated && after.restarts === before.restarts && (after.rung === 1 || after.rung === 2)
 }
 
 /** Delay before respawning the watch child on rung 2: 1 s, 2 s, 4 s. */
@@ -329,6 +335,11 @@ export interface ExeSources {
   env: string | undefined
   /** Plugin `userConfig.devorchExe`. */
   userConfig: unknown
+  /** The user's home (`USERPROFILE` on Windows, `HOME` elsewhere): the install launcher lives at
+   * `<home>/.devorch/bin/devorch(.exe)` (DEV-167). Optional: absent skips the launcher step. */
+  home?: string | undefined
+  /** `DEVORCH_INSTALL_DIR` from the host environment: overrides `<home>/.devorch` as the install root, as in the CLI. */
+  installDir?: string | undefined
   /** `PATH` from the host environment. */
   path: string | undefined
   /** `PATHEXT` from the host environment (Windows; absent elsewhere). */
@@ -338,7 +349,7 @@ export interface ExeSources {
 }
 
 export type ResolvedExe =
-  | { exe: string; source: 'env' | 'userConfig' | 'path' }
+  | { exe: string; source: 'env' | 'userConfig' | 'launcher' | 'path' }
   | { exe: null; reason: string }
 
 /** The not-found reason: the install command, and the option that points the mod at a CLI somewhere else. */
@@ -381,6 +392,20 @@ export function pathCandidates(s: Pick<ExeSources, 'path' | 'pathext' | 'windows
  * `<prefix>\node_modules\dev-orchestrator-cli\node_modules\@devorch\cli-win32-<arch>\bin\devorch.exe`, or the hoisted
  * `<prefix>\node_modules\@devorch\cli-win32-<arch>\bin\devorch.exe`.
  */
+/**
+ * The install launcher (DEV-167): `<DEVORCH_INSTALL_DIR or home/.devorch>/bin/devorch(.exe)`. It is the stable
+ * `devorch` every entry point ends at; it runs the version `current` names, so a respawn after `devorch update` lands
+ * on the new version, and it is never replaced in place (the mod keeping it running blocks no update).
+ */
+export function launcherPath(s: Pick<ExeSources, 'home' | 'installDir' | 'windows'>): string | null {
+  const root = nonEmpty(s.installDir) ? s.installDir.trim() : nonEmpty(s.home) ? joinPath(s.home.trim(), '.devorch', s.windows) : null
+  if (root === null || !isAbsolutePath(root)) return null
+  return joinPath(joinPath(root, 'bin', s.windows), s.windows ? 'devorch.exe' : 'devorch', s.windows)
+}
+
+/** Legacy (pre-launcher installs only): the npm platform exe behind a `.cmd` shim. Resolving it keeps npm's own
+ * `devorch.exe` mapped for the whole session, which is what made `npm i -g` fail with EBUSY; the launcher step in
+ * `resolveExe` comes first so this is reached only when no launcher is installed. */
 export function exeBehindNpmShim(cmdPath: string): string[] {
   const dir = cmdPath.replace(/[\\/][^\\/]+$/, '')
   const out: string[] = []
@@ -392,15 +417,18 @@ export function exeBehindNpmShim(cmdPath: string): string[] {
 }
 
 /**
- * `DEVORCH_EXE` -> `userConfig.devorchExe` -> a PATH lookup returning an absolute path -> not found. No recorded-path file
- * (D-L0-2): the CLI writes nothing into the plugin folder. A `.cmd` hit resolves to the `devorch.exe` behind the npm
- * shim when it is there, else stays the `.cmd` (the handshake then says whether it runs). `exists` is the host's file
+ * `DEVORCH_EXE` -> `userConfig.devorchExe` -> the install launcher (`launcherPath`, when the file exists) -> a PATH
+ * lookup returning an absolute path -> not found. No recorded-path file (D-L0-2): the CLI writes nothing into the
+ * plugin folder. On the PATH step a `.cmd` hit resolves to the `devorch.exe` behind the npm shim when it is there (a
+ * pre-launcher install), else stays the `.cmd` (the handshake then says whether it runs). `exists` is the host's file
  * check; a rejection reads as absent.
  */
 export async function resolveExe(s: ExeSources, exists: (path: string) => Promise<boolean>): Promise<ResolvedExe> {
   if (nonEmpty(s.env)) return { exe: s.env.trim(), source: 'env' }
   if (nonEmpty(s.userConfig)) return { exe: s.userConfig.trim(), source: 'userConfig' }
   const has = (p: string): Promise<boolean> => exists(p).catch(() => false)
+  const launcher = launcherPath(s)
+  if (launcher !== null && (await has(launcher))) return { exe: launcher, source: 'launcher' }
   for (const candidate of pathCandidates(s)) {
     if (!(await has(candidate))) continue
     if (s.windows && candidate.toLowerCase().endsWith('.cmd')) {
@@ -433,13 +461,17 @@ function nonEmpty(v: unknown): v is string {
 /**
  * The band suffix when the plugin and the CLI it runs carry different versions (still healthy), in both directions.
  * Plugin older: `devorch plugin install` updates it when this CLI has that command (the `plugin-install` feature);
- * a CLI without it is upgraded first. CLI older: the npm upgrade to the plugin's version. `0.0.0-dev` never nags.
+ * a CLI without it is upgraded first. CLI older: `devorch update` when the CLI has it (the `update` feature, DEV-167),
+ * else the one-time npm upgrade to the plugin's version that installs the launcher. `0.0.0-dev` never nags.
  */
 export function updateHint(modVersion: string, cliVersion: string, cliFeatures: readonly string[] = []): string | null {
   if (modVersion.startsWith('0.0.0')) return null
   const order = compareVersions(modVersion, cliVersion)
-  if (order < 0) return cliFeatures.includes('plugin-install') ? 'update: devorch plugin install' : 'update: npm i -g dev-orchestrator-cli'
-  if (order > 0) return `update: ${npmUpgrade(modVersion)}`
+  if (order < 0) {
+    if (cliFeatures.includes('plugin-install')) return 'update: devorch plugin install'
+    return cliFeatures.includes('update') ? 'update: devorch update' : 'update: npm i -g dev-orchestrator-cli'
+  }
+  if (order > 0) return `update: ${cliUpgrade(modVersion, cliFeatures)}`
   return null
 }
 

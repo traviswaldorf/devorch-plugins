@@ -145,7 +145,8 @@ Launch the restart-safe supervisor **backgrounded** so this session stays respon
 3. `devorch` on PATH.
 
 If the chosen binary answers `Error: 'run' is not a command.`, it predates the `run` commands: say so and ask the user
-to update the CLI (`npm i -g dev-orchestrator-cli@latest` or `dotnet tool update -g dev-orchestrator-cli`). Don't fall
+to update the CLI (`devorch update`; a CLI too old to have it: `npm i -g dev-orchestrator-cli@latest` or
+`dotnet tool update -g dev-orchestrator-cli`, once). Don't fall
 back to another binary silently.
 
 Run it with the **Bash tool's `run_in_background: true`**. Then surface the **portal URL** so the user can watch the

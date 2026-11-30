@@ -50,9 +50,9 @@ the DevOrch workspace's own `devorch-guard` mod.
 4. **Start Claude Code** in your repository, check `/mcp` lists `plugin:devorch:api` as connected, then
    run `/devorch:sdlc-drive <integrationExternalId>`.
 
-After upgrading the CLI, update the plugin to the same version with `devorch plugin install` (it runs
-`claude plugin marketplace update devorch-cli` and `claude plugin update devorch@devorch-cli`). The status band names the
-command whenever the plugin and the CLI versions differ, in either direction.
+After upgrading the CLI (`devorch update`, below), update the plugin to the same version with `devorch plugin install`
+(it runs `claude plugin marketplace update devorch-cli` and `claude plugin update devorch@devorch-cli`). The status band
+names the command whenever the plugin and the CLI versions differ, in either direction.
 
 ### No GitHub SSH key: `CLAUDE_CODE_PLUGIN_PREFER_HTTPS=1`
 
@@ -67,17 +67,41 @@ export CLAUDE_CODE_PLUGIN_PREFER_HTTPS=1          # bash / zsh
 setx CLAUDE_CODE_PLUGIN_PREFER_HTTPS 1            # Windows (terminals opened afterwards pick it up)
 ```
 
-### Upgrading on Windows: close Claude Code sessions first
+### Upgrading: `devorch update`
 
-On Windows a running Claude Code session keeps the plugin's MCP server (`devorch mcp serve`) running, and that holds
-`devorch.exe` inside npm's global `node_modules` open. `npm i -g dev-orchestrator-cli` then fails with `EBUSY`. Before
-you upgrade the CLI:
+The first run after `npm i -g` (or the dotnet tool) installs devorch into `~/.devorch` (`DEVORCH_INSTALL_DIR` moves
+it): a small launcher at `~/.devorch/bin/devorch(.exe)`, which every `devorch` on PATH ends at, and one folder per
+version under `~/.devorch/versions/`. The launcher runs the version the `current` file names. An update writes a new
+version folder and switches `current`; it never overwrites a file a running process uses, so it works with Claude Code
+sessions open, on Windows too:
 
-1. Close every Claude Code session that has the plugin enabled.
-2. `npm i -g dev-orchestrator-cli` (or `dotnet tool update -g dev-orchestrator-cli`).
-3. `devorch plugin install` to bring the plugin to the same version, then start Claude Code again.
+```bash
+devorch update                  # newest release on your channel (--channel next for prereleases)
+devorch plugin install          # bring the plugin to the same version
+devorch update --rollback       # back to the previous version (pins it; a plain `devorch update` unpins)
+devorch update --version 0.48.0 # exactly this version, pinned
+devorch update --list           # installed versions, current and previous
+```
 
-`devorch plugin install` prints the same reminder in its next steps.
+- **The next command runs the new version.** Processes already running keep the version they started on: the plugin's
+  MCP server until Claude Code restarts it (or you restart the session), while the companion's watcher notices within
+  about 25 s (`devorch run watch` exits 79) and the mod restarts it on the new version, keeping its place in the run.
+- **The download is verified.** `devorch update` checks the package's sha512 from the npm registry and smoke-tests the
+  new version before switching; a mismatch or a failed test leaves the current version untouched. The previous version
+  is kept for `--rollback`; older ones are removed once nothing runs them.
+- **`--version` refuses a release from before `devorch update`** (0.45.x and earlier): once current, it could not roll
+  back or update itself. `--version 0.45.2 --force` installs it anyway; to leave it, run the previous version's exe
+  directly: `~/.devorch/versions/<previous>/devorch update --rollback` (the update prints the exact path).
+- **A daily check tells you when a release is out.** At most once a day, in the background, devorch asks the registry
+  for the newest version and prints one line on an interactive terminal. It never slows a command down. Turn it off with
+  `devorch config set update.check false` (or `DEVORCH_UPDATE_CHECK=false`); it is always off when `CI` is set.
+  `update.auto: true` (user or local settings only) installs the new version in the background instead.
+- **`npm i -g dev-orchestrator-cli@newer` still works**, also with sessions open: npm's copy only seeds
+  `~/.devorch/versions/`, and the next command switches to it.
+
+Older installs that predate the launcher (0.45.x and earlier, which ran `devorch.exe` straight from npm's
+`node_modules`) still need every Claude Code session closed for that one `npm i -g` on Windows; after it,
+`devorch update` takes over.
 
 ### Enabling the plugin for a team (committed settings)
 
@@ -93,7 +117,8 @@ started in a fresh clone (once the folder is trusted) is offered the marketplace
 }
 ```
 
-Each person still needs the CLI on PATH (`npm i -g dev-orchestrator-cli`), a `devorch login`, and
+Each person still needs the CLI installed once (`npm i -g dev-orchestrator-cli`; `devorch update` afterwards), a
+`devorch login`, and
 `CLAUDE_CODE_PLUGIN_PREFER_HTTPS=1` when they have no GitHub SSH key.
 `DEVORCH_EXE` (or the plugin's `devorchExe` setting) overrides the executable the mod runs; the MCP server always runs
 `devorch` from PATH.
@@ -163,14 +188,21 @@ the mod keeps the last good values.
 ## Design notes
 
 - **Which `devorch` runs.** The CLI writes nothing into the plugin folder. The MCP server's `.mcp.json` command is a
-  bare `devorch`, which Claude Code's launcher resolves from PATH (on Windows it starts npm's `devorch.cmd` shim too).
-  The mod resolves the CLI itself, in this order: `DEVORCH_EXE`, the plugin's `devorchExe` option, then a PATH lookup
-  that honours `PATHEXT` (`.exe` and `.cmd`, then the bare name) and returns an absolute path. A spawn without a shell
-  cannot start a `.cmd`, so an npm `devorch.cmd` hit maps to the platform `devorch.exe` behind it
-  (`node_modules/dev-orchestrator-cli/node_modules/@devorch/cli-win32-<arch>/bin/devorch.exe`). Not found, the status
-  line says to `npm i -g dev-orchestrator-cli` or set `devorchExe`. The CLI must be 0.23.0 or later (the first release
-  that strips the global `--plugin-option`); an older one fails the handshake with the npm upgrade to the plugin's
-  version.
+  bare `devorch`, which Claude Code's launcher resolves from PATH (on Windows it starts npm's `devorch.cmd` shim, which
+  forwards to the install launcher). The mod resolves the CLI itself, in this order: `DEVORCH_EXE`, the plugin's
+  `devorchExe` option, the install launcher (`<DEVORCH_INSTALL_DIR or ~/.devorch>/bin/devorch(.exe)`, when it exists),
+  then a PATH lookup that honours `PATHEXT` (`.exe` and `.cmd`, then the bare name) and returns an absolute path.
+  The launcher comes first because it is never replaced in place and always runs the current version, so a watcher
+  respawned after `devorch update` lands on the new one. Only an install that predates the launcher reaches the PATH
+  step's legacy mapping: a spawn without a shell cannot start a `.cmd`, so an npm `devorch.cmd` hit maps to the platform
+  `devorch.exe` behind it (`node_modules/dev-orchestrator-cli/node_modules/@devorch/cli-win32-<arch>/bin/devorch.exe`).
+  Not found, the status line says to `npm i -g dev-orchestrator-cli` or set `devorchExe`. The CLI must be 0.23.0 or
+  later (the first release that strips the global `--plugin-option`); an older one fails the handshake with the npm
+  upgrade to the plugin's version. A CLI older than the plugin that has `devorch update` is told to run it.
+- **Exit 79 (CLI updated).** A watch started through the launcher exits 79, with no stdout line, once `current` names
+  another installed version. The mod re-runs the handshake and respawns the watch at once with `--since` its last
+  position, without counting a restart, at most twice a minute; a third 79 in that minute counts as an ordinary
+  restart, so a pointer that keeps moving cannot loop.
 - **The MCP server is `devorch mcp serve`.** Over stdio it resolves its base URL through the DevOrch settings files,
   with the plugin's `apiBase` option passed as the plugin layer (`--plugin-option apiBase=${user_config.apiBase}`). An
   empty or unsubstituted value counts as unset, so an empty option means "use the settings files". The mod reads the
