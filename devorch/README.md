@@ -95,7 +95,15 @@ devorch update --list           # installed versions, current and previous
 - **A daily check tells you when a release is out.** At most once a day, in the background, devorch asks the registry
   for the newest version and prints one line on an interactive terminal. It never slows a command down. Turn it off with
   `devorch config set update.check false` (or `DEVORCH_UPDATE_CHECK=false`); it is always off when `CI` is set.
-  `update.auto: true` (user or local settings only) installs the new version in the background instead.
+- **The companion's band shows it too**, at the right end of its row above the prompt:
+  `devorch 0.50.0 available · devorch update` once the check has seen a newer release (not while a version is pinned),
+  and `devorch 0.50.0 ready · restart` once a newer version is installed but this session still runs the old one. The
+  mod only re-reads `~/.devorch/update-state.json` and `~/.devorch/current` once a minute: no process, no network.
+- **Auto-download:** `devorch config set update.auto true --scope user` (it lands in `~/.devorch/settings.json`; also
+  `DEVORCH_UPDATE_AUTO=true`). When the daily check finds a newer version it downloads, verifies and switches to it in
+  the background, so the next start runs it: the band says `ready · restart`. It never moves a pinned version. It is
+  read from the user and local files only: a repository's committed `.devorch/settings.json` cannot choose the binary
+  you run.
 - **`npm i -g dev-orchestrator-cli@newer` still works**, also with sessions open: npm's copy only seeds
   `~/.devorch/versions/`, and the next command switches to it.
 

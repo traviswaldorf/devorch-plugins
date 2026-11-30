@@ -650,10 +650,83 @@ export function pathCandidates(s: Pick<ExeSources, 'path' | 'pathext' | 'windows
  * on the new version, and it is never replaced in place (the mod keeping it running blocks no update).
  */
 export function launcherPath(s: Pick<ExeSources, 'home' | 'installDir' | 'windows'>): string | null {
-  const root = nonEmpty(s.installDir) ? s.installDir.trim() : nonEmpty(s.home) ? joinPath(s.home.trim(), '.devorch', s.windows) : null
-  if (root === null || !isAbsolutePath(root)) return null
+  const root = installRoot(s)
+  if (root === null) return null
   return joinPath(joinPath(root, 'bin', s.windows), s.windows ? 'devorch.exe' : 'devorch', s.windows)
 }
+
+/** The install root (DEV-167): `DEVORCH_INSTALL_DIR`, else `<home>/.devorch`; null when neither is an absolute path. */
+export function installRoot(s: Pick<ExeSources, 'home' | 'installDir' | 'windows'>): string | null {
+  const root = nonEmpty(s.installDir) ? s.installDir.trim() : nonEmpty(s.home) ? joinPath(s.home.trim(), '.devorch', s.windows) : null
+  return root !== null && isAbsolutePath(root) ? root : null
+}
+
+/** The two install-root files the update notice reads: the cached check result and the `current` pointer. */
+export function updateFiles(root: string, windows: boolean): { state: string; current: string } {
+  return { state: joinPath(root, 'update-state.json', windows), current: joinPath(root, 'current', windows) }
+}
+
+// ---- the new-version notice (band right side) -------------------------------------------------------------------
+
+const VERSION_SHAPE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/
+
+/** What the mod needs from `<root>/update-state.json` (the CLI's daily check cache): the version each channel had at
+ * the last successful check, and whether the user pinned a version (rollback or `--version`). Unknown members and a
+ * malformed file read as nothing known. */
+export interface UpdateCache {
+  latest: Record<string, string>
+  pinned: boolean
+}
+
+export function parseUpdateState(text: string | null): UpdateCache {
+  const empty: UpdateCache = { latest: {}, pinned: false }
+  if (!text) return empty
+  try {
+    const j = JSON.parse(text) as { latest?: unknown; pinned?: unknown }
+    const latest: Record<string, string> = {}
+    if (j && typeof j.latest === 'object' && j.latest !== null) {
+      for (const [k, v] of Object.entries(j.latest as Record<string, unknown>)) if (typeof v === 'string' && VERSION_SHAPE.test(v)) latest[k] = v
+    }
+    return { latest, pinned: j?.pinned === true }
+  } catch {
+    return empty
+  }
+}
+
+/** The `current` pointer's version, or null when the file is missing or holds anything but a version. */
+export function parsePointer(text: string | null): string | null {
+  const v = text?.trim() ?? ''
+  return VERSION_SHAPE.test(v) ? v : null
+}
+
+export interface UpdateNoticeInputs {
+  /** The version the mod's own handshake ran (`version --json`): what this session's processes run. */
+  running: string | null
+  /** The version `<root>/current` names: what the next start runs. */
+  current: string | null
+  cache: UpdateCache
+  channel: string
+}
+
+/**
+ * The band's right-side update notice, or null:
+ *  - `devorch <v> ready · restart` when `current` already names a newer version than this session runs (an update,
+ *    `update.auto` or an npm upgrade installed it; the next session or MCP restart uses it);
+ *  - `devorch <v> available · devorch update` when the daily check saw a newer version on the channel than both, and
+ *    nothing is pinned.
+ * A development build (`0.0.0`) and an unknown running version never show one.
+ */
+export function updateNotice(i: UpdateNoticeInputs): string | null {
+  const running = i.running && VERSION_SHAPE.test(i.running) && !i.running.startsWith('0.0.0') ? i.running : null
+  if (running === null) return null
+  if (i.current && compareVersions(i.current, running) > 0) return `devorch ${i.current} ready · restart`
+  const latest = i.cache.latest[i.channel] ?? null
+  if (latest === null || i.cache.pinned) return null
+  return compareVersions(latest, running) > 0 ? `devorch ${latest} available · devorch update` : null
+}
+
+/** How often the mod re-reads the two small files (no process, no network): a check finishing mid-session shows up. */
+export const UPDATE_NOTICE_POLL_MS = 60_000
 
 /** Legacy (pre-launcher installs only): the npm platform exe behind a `.cmd` shim. Resolving it keeps npm's own
  * `devorch.exe` mapped for the whole session, which is what made `npm i -g` fail with EBUSY; the launcher step in
@@ -782,6 +855,7 @@ export const VIEW_KEYS = {
   fallbackWakeupSeconds: 'wake.fallbackWakeupSeconds',
   longPollSeconds: 'watch.longPollSeconds',
   watchTransport: 'watch.transport',
+  updateChannel: 'update.channel',
 } as const
 
 /** `devorch config get --json --settings-from <dir> [--plugin-option name=value]...`: the one resolve, run at start and
@@ -839,6 +913,8 @@ export interface Settings {
   /** `watch.transport`, handed to each `work-item watch` child as `--transport`; null when the view has no such key
    * (an older CLI), so the child uses its own default. */
   watchTransport: WatchTransport | null
+  /** `update.channel`: which channel's cached version the update notice compares against (`latest` when unset). */
+  updateChannel: string
   /** Where each value came from, as the CLI names it (`.devorch/settings.json`, `env (DEVORCH_WAKE_MODE)`, ...). */
   origins: Record<string, string>
   root: string | null
@@ -854,7 +930,7 @@ export interface Settings {
 /** Before the first resolve: nothing is known yet (the status reports `unresolved`; no watch starts without a base). */
 export const UNRESOLVED: Settings = {
   apiBase: null, wakeMode: 'auto', fallbackWakeupSeconds: FALLBACK_WAKEUP_DEFAULT, longPollSeconds: WAIT_SECONDS, watchTransport: null,
-  origins: {}, root: null, files: [], warnings: [], errors: [], resolved: false,
+  updateChannel: 'latest', origins: {}, root: null, files: [], warnings: [], errors: [], resolved: false,
 }
 
 /** The view's values as the mod's settings. Values are validated defensively (the CLI already typed them). */
@@ -876,6 +952,7 @@ export function settingsFromView(view: ConfigView): Settings {
     fallbackWakeupSeconds: num(VIEW_KEYS.fallbackWakeupSeconds, FALLBACK_WAKEUP_RANGE, FALLBACK_WAKEUP_DEFAULT),
     longPollSeconds: num(VIEW_KEYS.longPollSeconds, LONG_POLL_RANGE, WAIT_SECONDS),
     watchTransport: (WATCH_TRANSPORTS as readonly unknown[]).includes(transport) ? (transport as WatchTransport) : null,
+    updateChannel: (['latest', 'next'] as unknown[]).includes(get(VIEW_KEYS.updateChannel)?.value) ? (get(VIEW_KEYS.updateChannel)!.value as string) : 'latest',
     origins,
     root: view.root ?? null,
     files: view.files.map((f) => f.path).filter(nonEmpty),

@@ -19,6 +19,7 @@ import {
   PROBE_TIMEOUT_MS, WORK_ITEM_WATCH_FEATURE, isRunId, afterWorkItemExit, canWatchWorkItems, isWorkItemKey, matchingWatches,
   onWorkItemLine, planWatch, probeArgv, probeOutcome, underCap, watchKeyOf, workItemToastText, workItemWaitArgv,
   workItemWatchArgv, latestFor, unwatchReplyText, type ProbeOutcome, type StoppedWatch,
+  installRoot, parsePointer, parseUpdateState, updateFiles, updateNotice, UPDATE_NOTICE_POLL_MS,
 } from './supervision.ts'
 import { composeStatus, finishedToastText, timerWanted, type ComposeInput, type SlugState, type ViewToggles } from './status-compose.ts'
 import { bandRow, isVsCodeSurface, statusLineText } from './band-model.ts'
@@ -149,6 +150,8 @@ export const register: Register = (on, options) => {
   let toggles: ViewToggles = DEFAULT_TOGGLES
   /** The duration of the last CLI handshake (`version --json`), ms: the debug strip's rtt before a run call is timed. */
   let handshakeRttMs: number | null = null
+  /** The band's right-edge new-version notice (`updateNotice`), refreshed from the install root's files. */
+  let updateNoticeText: string | null = null
   /** Diagnostics for the status action: the last wake decision and how far the last submit got. */
   const diag: { decision?: { at: number; wake: boolean; reason?: string; why?: string }; submit?: { at: number; stage: string } } = {}
 
@@ -284,6 +287,7 @@ export const register: Register = (on, options) => {
           pollMode: settings.wakeMode === 'poll',
           updateHint: cli.ok && cli.version ? updateHint(modVersion, cli.version, cli.features) : null,
           settingsHint: settingsHint(settings),
+          updateNotice: updateNoticeText,
         },
         toggles,
         mainTurnActive: turnRunning,
@@ -906,19 +910,19 @@ export const register: Register = (on, options) => {
       // AC-15 + DEV-167: DEVORCH_EXE -> userConfig.devorchExe -> the install launcher (<home>/.devorch/bin) -> PATH
       // (absolute; an npm .cmd hit maps to the exe behind it only for a pre-launcher install).
       const windows = await $.session.info().then((i) => i.platform === 'windows').catch(() => false)
-      const resolved = await resolveExe(
-        {
-          env: (await $.env.get('DEVORCH_EXE')) ?? undefined,
-          userConfig: options?.devorchExe,
-          // Literal names only: the host lists the variables a module reads, so it refuses a computed name.
-          home: (windows ? await $.env.get('USERPROFILE') : await $.env.get('HOME')) ?? undefined,
-          installDir: (await $.env.get('DEVORCH_INSTALL_DIR')) ?? undefined,
-          path: (await $.env.get('PATH')) ?? undefined,
-          pathext: (await $.env.get('PATHEXT')) ?? undefined,
-          windows,
-        },
-        (path) => $.fs.exists(path),
-      )
+      const sources = {
+        env: (await $.env.get('DEVORCH_EXE')) ?? undefined,
+        userConfig: options?.devorchExe,
+        // Literal names only: the host lists the variables a module reads, so it refuses a computed name.
+        home: (windows ? await $.env.get('USERPROFILE') : await $.env.get('HOME')) ?? undefined,
+        installDir: (await $.env.get('DEVORCH_INSTALL_DIR')) ?? undefined,
+        path: (await $.env.get('PATH')) ?? undefined,
+        pathext: (await $.env.get('PATHEXT')) ?? undefined,
+        windows,
+      }
+      const root = installRoot(sources)
+      updatePaths = root === null ? null : updateFiles(root, windows)
+      const resolved = await resolveExe(sources, (path) => $.fs.exists(path))
       if (resolved.exe === null) {
         cli = { ok: false, reason: resolved.reason, exe: null, version: null, features: [] }
         redraw()
@@ -947,7 +951,33 @@ export const register: Register = (on, options) => {
         version = null
       }
       cli = { ok: supports.ok, reason: supports.ok ? supports.reason : `${supports.reason} (${resolved.source}: ${resolved.exe})`, exe: resolved.exe, version, features }
+      // The session's processes (the plugin's MCP server above all) keep the version they started on; a later
+      // re-handshake (the watcher's exit-79 respawn) must not hide "ready · restart".
+      sessionCliVersion ??= version
+      await refreshUpdateNotice(false)
       redraw()
+    }
+
+    // ---- the new-version notice: two small file reads, no process, no network (the CLI's daily check fetches) ----
+
+    let updatePaths: { state: string; current: string } | null = null
+    /** The CLI version this session's first handshake saw. */
+    let sessionCliVersion: string | null = null
+    let updatePoll: Timer | null = null
+
+    /** Re-reads `<root>/update-state.json` and `<root>/current` and redraws when the notice changed. */
+    async function refreshUpdateNotice(draw = true): Promise<void> {
+      const next = updatePaths
+        ? updateNotice({
+          running: sessionCliVersion ?? cli.version,
+          current: parsePointer(await readText(updatePaths.current)),
+          cache: parseUpdateState(await readText(updatePaths.state)),
+          channel: settings.updateChannel,
+        })
+        : null
+      if (next === updateNoticeText) return
+      updateNoticeText = next
+      if (draw) redraw()
     }
 
     // ---- /devorch-answer: the answer goes on stdin, never in argv, and is never echoed (CC-4) ------------------
@@ -980,6 +1010,7 @@ export const register: Register = (on, options) => {
 
     async function shutdown(): Promise<void> {
       settingsPoll?.cancel()
+      updatePoll?.cancel()
       settingsPending?.cancel()
       syncTimer(false)
       for (const run of [...runs.values()]) await stop(run)
@@ -1096,6 +1127,9 @@ export const register: Register = (on, options) => {
       await refreshSettings()
       for (const w of settings.warnings) $.ui.toast(w)
       settingsPoll = $.clock.every(SETTINGS_POLL_MS, () => void checkSettingsFiles())
+      // The channel is known now (config get); the daily check may also finish while the session runs.
+      await refreshUpdateNotice()
+      updatePoll = $.clock.every(UPDATE_NOTICE_POLL_MS, () => void refreshUpdateNotice())
       const held = await $.state.get({ plugin: 'devorch', key: 'watched' }).catch(() => ({ value: undefined }))
       // No --since on restore: the session lost `latest` with the reload, so it needs the current position now,
       // not the next change (a parked run would otherwise leave the restored watch with nothing to wake on).

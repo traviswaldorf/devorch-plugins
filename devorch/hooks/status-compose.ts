@@ -55,6 +55,9 @@ export interface HealthInput {
   pollMode: boolean
   updateHint: string | null
   settingsHint: string | null
+  /** A newer devorch is published or already installed (`updateNotice` in supervision.ts); shown last, at the
+   * band's right edge, while everything else is healthy too. Optional so older callers compose unchanged. */
+  updateNotice?: string | null
 }
 
 export interface ViewToggles {
@@ -197,7 +200,8 @@ function stateWord(d: DerivedState): string {
 
 /**
  * The right-side segments, in order and each only when true: Stop-hook armed, `offline: <reason>`, the rung label
- * for rungs 2-4, wake broken, wake: poll, the update hint, the settings hint. Empty when everything is healthy.
+ * for rungs 2-4, wake broken, wake: poll, the update hint, the settings hint, then the new-version notice (the
+ * rightmost, in the info tone). Empty when everything is healthy and no newer version is known.
  */
 export function healthSegments(h: HealthInput, rung: Rung | null): Segment[] {
   const out: Segment[] = []
@@ -211,6 +215,7 @@ export function healthSegments(h: HealthInput, rung: Rung | null): Segment[] {
   if (h.pollMode) out.push({ text: 'wake: poll', tone: 'muted' })
   if (h.updateHint) out.push({ text: h.updateHint, tone: 'muted' })
   if (h.settingsHint) out.push({ text: h.settingsHint, tone: 'muted' })
+  if (h.updateNotice && !h.updateHint) out.push({ text: h.updateNotice, tone: 'info' })
   return out
 }
 
