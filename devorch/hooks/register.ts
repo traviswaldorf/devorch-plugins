@@ -967,7 +967,8 @@ export const register: Register = (on, options) => {
 
     /** Re-reads `<root>/update-state.json` and `<root>/current` and redraws when the notice changed. */
     async function refreshUpdateNotice(draw = true): Promise<void> {
-      const next = updatePaths
+      // Not `next`: inside a hook that name is the continuation, and the host refuses a module that shadows it.
+      const notice = updatePaths
         ? updateNotice({
           running: sessionCliVersion ?? cli.version,
           current: parsePointer(await readText(updatePaths.current)),
@@ -975,8 +976,8 @@ export const register: Register = (on, options) => {
           channel: settings.updateChannel,
         })
         : null
-      if (next === updateNoticeText) return
-      updateNoticeText = next
+      if (notice === updateNoticeText) return
+      updateNoticeText = notice
       if (draw) redraw()
     }
 
