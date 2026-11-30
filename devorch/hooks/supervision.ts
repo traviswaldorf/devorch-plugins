@@ -10,7 +10,7 @@
  */
 
 import {
-  EXIT, MAX_RESTARTS, SETTLE_MS, afterChildExit, answerArgv, cliUpgrade, compareVersions, isOwnLease, positionOf,
+  EXIT, MAX_RESTARTS, RUN_POSITION, SETTLE_MS, afterChildExit, answerArgv, cliUpgrade, compareVersions, isOwnLease, positionOf,
   type LadderState, type PlatformEventEnvelope, type Rung, type RunPositionData,
 } from './core.ts'
 import type { SlugState, ViewToggles } from './status-compose.ts'
@@ -26,8 +26,12 @@ export const CLI_OPTIONS = {
   'run watch': ['--since', '--base-url'],
   'run wait': ['--since', '--seconds', '--base-url'],
   'run context': ['--base-url'],
+  // DEV-168: the work-item watch child, its one-shot sibling (rung 3) and the non-parking GUID probe (TQ-1).
+  'work-item watch': ['--since', '--transport', '--base-url'],
+  'work-item wait': ['--since', '--seconds', '--base-url'],
   'blocker answer': ['--stdin', '--json', '--base-url'],
-  version: ['--json'],
+  // DEV-168 AC-19: the handshake passes the settings layers too, so version reports the transport the child uses.
+  version: ['--json', '--settings-from', '--plugin-option'],
   'config get': ['--json', '--settings-from', '--plugin-option'],
   // Not built by the mod: the plugin's .mcp.json runs it (checked by a test against that file).
   'mcp serve': ['--plugin-option'],
@@ -80,14 +84,23 @@ export function answerStdinArgv(exe: string, slug: string, blockerRef: string, b
   return [...validated.slice(0, 5), '--stdin', '--json', '--base-url', baseUrl]
 }
 
-export function versionArgv(exe: string): string[] {
-  return [exe, 'version', '--json']
+/**
+ * `devorch version --json`, with the same settings layers as `config get` (`--settings-from <projectDir>` and the plugin
+ * options) when `projectDir` is given, so the `watchTransport` / `hub` it reports are resolved exactly as the
+ * `--transport` the mod hands each `work-item watch` child (DEV-168 AC-19). Both are global CLI options since 0.23.0
+ * (MIN_CLI); an unusable `projectDir` drops the layers rather than failing the handshake.
+ */
+export function versionArgv(exe: string, projectDir?: string, options?: Record<string, unknown>): string[] {
+  const argv = [exe, 'version', '--json']
+  if (projectDir !== undefined && nonEmpty(projectDir) && !projectDir.startsWith('-')) argv.push(...settingsLayerArgv(projectDir, options))
+  return argv
 }
 
 /** The command (`run watch`, `version`, ...) and the options an argv uses, for the contract test. */
 export function optionsOf(argv: readonly string[]): { command: string; options: string[] } {
   const words = argv.slice(1)
-  const command = words[0] === 'run' || words[0] === 'blocker' || words[0] === 'mcp' || words[0] === 'config' ? `${words[0]} ${words[1]}` : (words[0] ?? '')
+  const grouped = ['run', 'blocker', 'mcp', 'config', 'work-item']
+  const command = grouped.includes(words[0] ?? '') ? `${words[0]} ${words[1]}` : (words[0] ?? '')
   return { command, options: words.filter((w) => w.startsWith('--')) }
 }
 
@@ -99,6 +112,240 @@ const RUN_ID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-
 
 export function isRunId(value: unknown): value is string {
   return typeof value === 'string' && RUN_ID.test(value)
+}
+
+// ---- work-item watches (DEV-168 phase 5) ----------------------------------------------------------------------
+
+/** The CLI feature that offers `devorch work-item watch` / `wait` (WatchCommands.Features). Without it the mod offers
+ * no work-item form (AC-6). */
+export const WORK_ITEM_WATCH_FEATURE = 'work-item-watch'
+
+export function canWatchWorkItems(features: readonly string[]): boolean {
+  return features.includes(WORK_ITEM_WATCH_FEATURE)
+}
+
+/** What a watch follows: one run (today's path, the step skill's), or a work item and whichever run is current. */
+export type WatchKind = 'run' | 'workItem'
+
+/** A work item slug as the mod accepts it: starts alphanumeric (so argv never reads it as an option), no whitespace,
+ * at most SLUG_MAX characters, and not a GUID (a GUID is an id, resolved by the probe). */
+const SLUG = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/
+
+export function isSlug(value: unknown): value is string {
+  return typeof value === 'string' && SLUG.test(value) && !RUN_ID.test(value)
+}
+
+/** A work-item key: a slug or a work item's ExternalId (a GUID). */
+export function isWorkItemKey(value: unknown): value is string {
+  return isSlug(value) || isRunId(value)
+}
+
+function assertWorkItemKey(key: string): void {
+  if (!isWorkItemKey(key)) throw new Error('not a work item key')
+}
+
+/** The watch transports the CLI accepts (`watch.transport`, DEC-8). */
+export const WATCH_TRANSPORTS = ['realtime', 'longpoll'] as const
+export type WatchTransport = (typeof WATCH_TRANSPORTS)[number]
+
+/** `devorch work-item watch <key> --base-url <url> [--transport <t>] [--since <token>]`: the long-lived child of a
+ * work-item watch. It follows run switches itself and ends only on archive (exit 0), not found (66) or auth (77). */
+export function workItemWatchArgv(exe: string, key: string, baseUrl: string, since: string | null, transport: WatchTransport | null): string[] {
+  assertWorkItemKey(key)
+  if (!isBaseUrl(baseUrl)) throw new Error('invalid base URL')
+  return [exe, 'work-item', 'watch', key, '--base-url', baseUrl, ...(transport ? ['--transport', transport] : []), ...(since ? ['--since', since] : [])]
+}
+
+/** `devorch work-item wait <key> --seconds <n> --base-url <url> [--since <token>]`: one rung-3 long-poll of a work item. */
+export function workItemWaitArgv(exe: string, key: string, baseUrl: string, since: string | null, seconds: number = WAIT_SECONDS): string[] {
+  assertWorkItemKey(key)
+  if (!isBaseUrl(baseUrl)) throw new Error('invalid base URL')
+  const s = clampInt(seconds, LONG_POLL_RANGE[0], LONG_POLL_RANGE[1], WAIT_SECONDS)
+  return [exe, 'work-item', 'wait', key, '--seconds', String(s), '--base-url', baseUrl, ...(since ? ['--since', since] : [])]
+}
+
+/** The GUID probe (TQ-1): `devorch work-item wait <guid> --seconds 0 --base-url <url>`, a read that never parks. The
+ * server matches a GUID as a work item ExternalId first, so exit 0 means a work item and 66 means "not a work item in
+ * the active workspace" (the mod then treats the GUID as a run id). */
+export function probeArgv(exe: string, id: string, baseUrl: string): string[] {
+  if (!isRunId(id)) throw new Error('not a GUID')
+  if (!isBaseUrl(baseUrl)) throw new Error('invalid base URL')
+  return [exe, 'work-item', 'wait', id, '--seconds', '0', '--base-url', baseUrl]
+}
+
+/** How long the mod lets the probe take. */
+export const PROBE_TIMEOUT_MS = 15_000
+
+export type ProbeOutcome =
+  | { kind: 'workItem'; slug: string; workItemId: string; envelope: PlatformEventEnvelope }
+  | { kind: 'run' }
+  | { kind: 'error'; reason: string }
+
+/** What the probe's exit says: 0 with a work-item line is a work item (its slug comes from the line), 66 is a run id,
+ * anything else is an error the reply names by exit code only. */
+export function probeOutcome(exitCode: number, stdout: string | null): ProbeOutcome {
+  if (exitCode === EXIT.notFound) return { kind: 'run' }
+  if (exitCode !== EXIT.done) return { kind: 'error', reason: exitCode === EXIT.auth ? 'devorch is not signed in (exit 77)' : `the id check failed (exit ${exitCode})` }
+  const line = (stdout ?? '').split(/\r?\n/).find((l) => l.trim().length > 0) ?? ''
+  const envelope = parseWorkItemLine(line)
+  const item = envelope ? workItemOf(envelope) : null
+  if (!envelope || !item) return { kind: 'error', reason: 'the id check printed something other than a work-item line' }
+  return { kind: 'workItem', slug: item.slug, workItemId: item.id, envelope }
+}
+
+export const WORK_ITEM_POSITION = 'work-item.position'
+
+/** The members of a `work-item.position` envelope's data the mod reads (WorkItemPositionEnvelopeFactory). */
+export interface WorkItemPositionData {
+  position: string
+  workItem: { id: string; slug: string }
+  archived: boolean
+  runId: string | null
+  runChanged: boolean
+  run: RunPositionData | null
+}
+
+function parseWorkItemLine(line: string): PlatformEventEnvelope | null {
+  const trimmed = line.trim()
+  if (trimmed.length === 0 || trimmed.length > 64 * 1024) return null
+  try {
+    const v = JSON.parse(trimmed) as PlatformEventEnvelope
+    return v && typeof v === 'object' && v.type === WORK_ITEM_POSITION && typeof v.data === 'object' && v.data !== null ? v : null
+  } catch {
+    return null
+  }
+}
+
+/** The work item an envelope names: a slug (as the mod accepts one) and a GUID id, or null. */
+export function workItemOf(envelope: PlatformEventEnvelope): { id: string; slug: string } | null {
+  const w = (envelope.data as { workItem?: unknown }).workItem as { id?: unknown; slug?: unknown } | undefined
+  if (!w || typeof w !== 'object' || !isRunId(w.id) || !isSlug(w.slug)) return null
+  return { id: w.id.toLowerCase(), slug: w.slug }
+}
+
+/** A `work-item.position` envelope's data, validated, or null. */
+export function workItemPositionOf(envelope: PlatformEventEnvelope): WorkItemPositionData | null {
+  if (envelope.type !== WORK_ITEM_POSITION) return null
+  const d = envelope.data as Partial<WorkItemPositionData>
+  const item = workItemOf(envelope)
+  if (!item || typeof d.position !== 'string') return null
+  const runId = isRunId(d.runId) ? d.runId.toLowerCase() : null
+  const run = d.run && typeof d.run === 'object' && typeof d.run.position === 'string' && typeof d.run.control === 'string' ? d.run : null
+  return { position: d.position, workItem: item, archived: d.archived === true, runId, runChanged: d.runChanged === true, run: runId ? run : null }
+}
+
+/**
+ * The current run's position as a `run.position` envelope (or null with no current run), so the band composer and the
+ * `$.devorch` hook read a work-item watch exactly as they read a run watch.
+ */
+export function runEnvelopeOf(envelope: PlatformEventEnvelope, d: WorkItemPositionData): PlatformEventEnvelope | null {
+  if (!d.runId || !d.run) return null
+  return {
+    id: envelope.id, type: RUN_POSITION, version: 1, occurredAt: envelope.occurredAt, org: envelope.org, actor: null,
+    subject: { kind: 'run', externalId: d.runId }, run: { externalId: d.runId }, data: d.run as unknown as Record<string, unknown>,
+  }
+}
+
+/** What the mod holds about one work-item watch, as the reducer sees it. */
+export interface WorkItemWatchState {
+  /** The current run, as far as the mod has seen; null before the first line or with no run. */
+  runId: string | null
+  lastToken: string | null
+}
+
+export type WorkItemLineAction =
+  | { kind: 'skip' }
+  | {
+    kind: 'position'
+    token: string
+    slug: string
+    workItemId: string
+    runId: string | null
+    /** The current run's position as a run.position envelope, or null with no current run. */
+    latest: PlatformEventEnvelope | null
+    /** The current run changed: register.ts routes this through its one onRunSwitch. */
+    runSwitched: boolean
+    toast: string | null
+    /** The item was archived: stop watching (the CLI child ends after this line). */
+    unwatch: boolean
+  }
+
+/**
+ * The pure reducer for one line of a work-item watch (AC-1, AC-7, AC-14). A repeated token or a line that is not a
+ * work-item.position is skipped. A run switch (the server's `runChanged`, or a new run id after the mod saw another)
+ * yields `runSwitched` and a toast naming the slug; an archived item yields `unwatch` and a toast naming the slug. A run
+ * going terminal is just a position: the watch keeps following the item. Toast text holds the slug only, never an id
+ * or any server text.
+ */
+export function onWorkItemLine(state: WorkItemWatchState, envelope: PlatformEventEnvelope): WorkItemLineAction {
+  const d = workItemPositionOf(envelope)
+  if (!d || d.position === state.lastToken) return { kind: 'skip' }
+  const slug = d.workItem.slug
+  const runSwitched = d.runId !== null && (d.runChanged || (state.runId !== null && state.runId !== d.runId))
+  const toast = d.archived ? workItemToastText(slug, 'archived') : runSwitched ? workItemToastText(slug, 'switched') : null
+  return {
+    kind: 'position', token: d.position, slug, workItemId: d.workItem.id, runId: d.runId,
+    latest: runEnvelopeOf(envelope, d), runSwitched, toast, unwatch: d.archived,
+  }
+}
+
+export type WorkItemEvent = 'watching' | 'switched' | 'archived' | 'not-found' | 'unwatched' | 'old-cli' | 'ended'
+
+/** Every reply and toast about a work-item watch: the slug and a fixed phrase, never an id or server text (AC-7). */
+export function workItemToastText(slug: string, event: WorkItemEvent): string {
+  switch (event) {
+    case 'watching': return `Watching ${slug}; the status follows its current run`
+    case 'switched': return `${slug} moved to a new run`
+    case 'archived': return `${slug} was archived; stopped watching`
+    case 'not-found': return `${slug} was not found in the active workspace; stopped watching`
+    case 'unwatched': return `Stopped watching ${slug}`
+    case 'old-cli': return `Not watching ${slug}: this devorch CLI cannot watch a work item (it lacks ${WORK_ITEM_WATCH_FEATURE}); update it with devorch plugin install or npm i -g dev-orchestrator-cli`
+    case 'ended': return `The watch of ${slug} ended; stopped watching`
+  }
+}
+
+/** A stopped watch as `/devorch-unwatch` names it: a work item by its slug, a run by its run id (as run replies are). */
+export type StoppedWatch = { kind: 'workItem'; slug: string } | { kind: 'run'; runId: string }
+
+/**
+ * The `/devorch-unwatch` reply (AC-7): every stopped watch by name, never a count alone. A work item is its slug (never
+ * an id, never server text); a run is `run <runId>`, the way every run-watch reply names it.
+ */
+export function unwatchReplyText(stopped: readonly StoppedWatch[]): string {
+  if (stopped.length === 0) return 'Not watching anything'
+  const only = stopped.length === 1 ? stopped[0] : undefined
+  if (only?.kind === 'workItem') return workItemToastText(only.slug, 'unwatched')
+  return `Stopped watching ${stopped.map((w) => (w.kind === 'workItem' ? w.slug : `run ${w.runId}`)).join(', ')}`
+}
+
+/** What `latestFor` reads about each watch. */
+export type LatestSource = { kind: 'run' | 'workItem'; key: string; currentRunId: string | null; latest: PlatformEventEnvelope | null }
+
+/**
+ * `$.devorch.latest(runId)`: the run's latest `run.position` envelope. A run watch of that run answers first; else a
+ * work-item watch whose current run is that run answers with the `run.position` it synthesized for the band (its
+ * `latest`), so the hook reads a work-item watch exactly as a run watch.
+ */
+export function latestFor(watches: Iterable<LatestSource>, runId: string): PlatformEventEnvelope | null {
+  const id = runId.toLowerCase()
+  let viaItem: PlatformEventEnvelope | null = null
+  for (const w of watches) {
+    if (w.kind === 'run' && w.key === id) return w.latest
+    if (w.kind === 'workItem' && viaItem === null && w.currentRunId === id) viaItem = w.latest
+  }
+  return viaItem
+}
+
+/**
+ * After a work-item watch child exited: 66 (deleted, or not in the active workspace) and 0 (archived, after its line)
+ * stop the watch with a slug toast; anything else is the run watch's ladder (77 offline, a crash restarts, and 79,
+ * the CLI updated, is the same free respawn onto the new version, `isFreeUpdateRespawn`, DEV-167 A6).
+ */
+export function afterWorkItemExit(state: LadderState, exitCode: number | null, slug: string, now: number = 0):
+  { unwatch: true; toast: string } | { unwatch: false; ladder: LadderState } {
+  if (exitCode === EXIT.notFound) return { unwatch: true, toast: workItemToastText(slug, 'not-found') }
+  if (exitCode === EXIT.done) return { unwatch: true, toast: workItemToastText(slug, 'ended') }
+  return { unwatch: false, ladder: afterWatchExit(state, exitCode, now) }
 }
 
 // ---- exit codes (D5, R12) ------------------------------------------------------------------------------------
@@ -311,7 +558,12 @@ export const MAX_WATCHED = 8
 
 export function canWatch(watched: readonly string[], runId: string): { ok: true } | { ok: false; reason: string } {
   if (!isRunId(runId)) return { ok: false, reason: 'not a run id' }
-  if (watched.some((w) => w.toLowerCase() === runId.toLowerCase())) return { ok: true }
+  return underCap(watched, runId)
+}
+
+/** The cap for a watch by its map key (`watchKeyOf`): run and work-item watches share MAX_WATCHED. */
+export function underCap(watched: readonly string[], key: string): { ok: true } | { ok: false; reason: string } {
+  if (watched.some((w) => w.toLowerCase() === key.toLowerCase())) return { ok: true }
   if (watched.length >= MAX_WATCHED) return { ok: false, reason: 'watch limit' }
   return { ok: true }
 }
@@ -521,7 +773,7 @@ export const LONG_POLL_RANGE = [5, WAIT_SECONDS] as const
  * precedence rule (defaults < ~/.devorch/settings.json < .devorch/settings.json < .devorch/settings.local.json <
  * plugin options < DEVORCH_* env < flags); the mod never computes one. An empty option is not passed (absent).
  */
-export const PLUGIN_OPTIONS = ['apiBase', 'wakeMode', 'fallbackWakeupSeconds', 'longPollSeconds'] as const
+export const PLUGIN_OPTIONS = ['apiBase', 'wakeMode', 'fallbackWakeupSeconds', 'longPollSeconds', 'watchTransport'] as const
 
 /** The settings keys the mod reads from the view, by the name the mod uses. */
 export const VIEW_KEYS = {
@@ -529,6 +781,7 @@ export const VIEW_KEYS = {
   wakeMode: 'wake.mode',
   fallbackWakeupSeconds: 'wake.fallbackWakeupSeconds',
   longPollSeconds: 'watch.longPollSeconds',
+  watchTransport: 'watch.transport',
 } as const
 
 /** `devorch config get --json --settings-from <dir> [--plugin-option name=value]...`: the one resolve, run at start and
@@ -536,7 +789,13 @@ export const VIEW_KEYS = {
  * session cwd to the project root exactly as the plugin's MCP server does from its cwd, so both use one root (R-16). */
 export function configGetArgv(exe: string, projectDir: string, options: Record<string, unknown> | undefined): string[] {
   if (!nonEmpty(projectDir) || projectDir.startsWith('-')) throw new Error('invalid project directory')
-  const argv = [exe, 'config', 'get', '--json', '--settings-from', projectDir]
+  return [exe, 'config', 'get', '--json', ...settingsLayerArgv(projectDir, options)]
+}
+
+/** The settings layers the mod gives the CLI: `--settings-from <projectDir>` and one `--plugin-option name=value` per
+ * set plugin option (an empty or unexpanded `${...}` option is absent). */
+function settingsLayerArgv(projectDir: string, options: Record<string, unknown> | undefined): string[] {
+  const argv = ['--settings-from', projectDir]
   for (const name of PLUGIN_OPTIONS) {
     const v = options?.[name]
     const text = typeof v === 'number' && Number.isFinite(v) ? String(v) : typeof v === 'string' ? v.trim() : ''
@@ -577,6 +836,9 @@ export interface Settings {
   fallbackWakeupSeconds: number
   /** Rung-3 `devorch run wait --seconds`. */
   longPollSeconds: number
+  /** `watch.transport`, handed to each `work-item watch` child as `--transport`; null when the view has no such key
+   * (an older CLI), so the child uses its own default. */
+  watchTransport: WatchTransport | null
   /** Where each value came from, as the CLI names it (`.devorch/settings.json`, `env (DEVORCH_WAKE_MODE)`, ...). */
   origins: Record<string, string>
   root: string | null
@@ -591,7 +853,7 @@ export interface Settings {
 
 /** Before the first resolve: nothing is known yet (the status reports `unresolved`; no watch starts without a base). */
 export const UNRESOLVED: Settings = {
-  apiBase: null, wakeMode: 'auto', fallbackWakeupSeconds: FALLBACK_WAKEUP_DEFAULT, longPollSeconds: WAIT_SECONDS,
+  apiBase: null, wakeMode: 'auto', fallbackWakeupSeconds: FALLBACK_WAKEUP_DEFAULT, longPollSeconds: WAIT_SECONDS, watchTransport: null,
   origins: {}, root: null, files: [], warnings: [], errors: [], resolved: false,
 }
 
@@ -602,6 +864,7 @@ export function settingsFromView(view: ConfigView): Settings {
   for (const [name, key] of Object.entries(VIEW_KEYS)) if (get(key)) origins[name] = get(key)!.origin
   const mode = get(VIEW_KEYS.wakeMode)?.value
   const apiBase = get(VIEW_KEYS.apiBase)?.value
+  const transport = get(VIEW_KEYS.watchTransport)?.value
   const num = (key: string, range: readonly [number, number], fallback: number) => clampInt(Number(get(key)?.value), range[0], range[1], fallback)
   const errors = [
     ...view.files.filter((f) => f.error).map((f) => `${f.path}: ${f.error}`),
@@ -612,6 +875,7 @@ export function settingsFromView(view: ConfigView): Settings {
     wakeMode: (WAKE_MODES as readonly unknown[]).includes(mode) ? (mode as WakeMode) : 'auto',
     fallbackWakeupSeconds: num(VIEW_KEYS.fallbackWakeupSeconds, FALLBACK_WAKEUP_RANGE, FALLBACK_WAKEUP_DEFAULT),
     longPollSeconds: num(VIEW_KEYS.longPollSeconds, LONG_POLL_RANGE, WAIT_SECONDS),
+    watchTransport: (WATCH_TRANSPORTS as readonly unknown[]).includes(transport) ? (transport as WatchTransport) : null,
     origins,
     root: view.root ?? null,
     files: view.files.map((f) => f.path).filter(nonEmpty),
@@ -713,21 +977,54 @@ export function runStatus(r: RunView & { baseUrl: string; pendingWake: boolean; 
 
 // ---- the watched set kept in $.state (D10) ------------------------------------------------------------------
 
-export interface WatchEntry {
+/** A watched run (today's entry shape; an older mod's `{runId, ...}` entries restore as these). */
+export interface RunWatchEntry {
+  kind: 'run'
   runId: string
   baseUrl: string
   lastToken?: string
   addedAt: number
 }
 
-/** Validate a watched set read back from `$.state`: drop malformed entries, keep the first of any duplicate, cap. */
+/** A watched work item (DEV-168): `key` is what the child is given (a slug, or the ExternalId the probe resolved);
+ * `slug` is what every reply, toast and band row shows. */
+export interface WorkItemWatchEntry {
+  kind: 'workItem'
+  key: string
+  slug: string
+  baseUrl: string
+  lastToken?: string
+  addedAt: number
+}
+
+export type WatchEntry = RunWatchEntry | WorkItemWatchEntry
+
+/** The key a watch has in the mod's map: the run id for a run watch (so the step skill's `{runId}` calls find it),
+ * `wi:<key>` for a work-item watch. Lowercase. */
+export function watchKeyOf(entry: { kind: 'run'; runId: string } | { kind: 'workItem'; key: string }): string {
+  return entry.kind === 'run' ? entry.runId.toLowerCase() : `wi:${entry.key.toLowerCase()}`
+}
+
+/** Validate a watched set read back from `$.state`: drop malformed entries, keep the first of any duplicate, cap.
+ * An entry with no `kind` (saved by an older mod) is a run watch (G-23). */
 export function restoreWatched(value: unknown): WatchEntry[] {
   const runs = (value as { runs?: unknown } | null | undefined)?.runs
   if (!Array.isArray(runs)) return []
   const out: WatchEntry[] = []
-  for (const r of runs as Partial<WatchEntry>[]) {
-    if (!r || !isRunId(r.runId) || !isBaseUrl(r.baseUrl) || out.some((o) => o.runId === (r.runId as string).toLowerCase())) continue
-    out.push({ runId: r.runId.toLowerCase(), baseUrl: r.baseUrl, addedAt: typeof r.addedAt === 'number' ? r.addedAt : 0, ...(typeof r.lastToken === 'string' ? { lastToken: r.lastToken } : {}) })
+  const keys = new Set<string>()
+  for (const raw of runs as Record<string, unknown>[]) {
+    if (!raw || typeof raw !== 'object' || !isBaseUrl(raw.baseUrl)) continue
+    const addedAt = typeof raw.addedAt === 'number' ? raw.addedAt : 0
+    const token = typeof raw.lastToken === 'string' ? { lastToken: raw.lastToken } : {}
+    let entry: WatchEntry | null = null
+    if ((raw.kind === undefined || raw.kind === 'run') && isRunId(raw.runId)) {
+      entry = { kind: 'run', runId: raw.runId.toLowerCase(), baseUrl: raw.baseUrl, addedAt, ...token }
+    } else if (raw.kind === 'workItem' && isWorkItemKey(raw.key) && isSlug(raw.slug)) {
+      entry = { kind: 'workItem', key: raw.key.toLowerCase(), slug: raw.slug, baseUrl: raw.baseUrl, addedAt, ...token }
+    }
+    if (!entry || keys.has(watchKeyOf(entry))) continue
+    keys.add(watchKeyOf(entry))
+    out.push(entry)
     if (out.length >= MAX_WATCHED) break
   }
   return out
@@ -749,22 +1046,66 @@ export function logLine(t: number, runId: string, event: string, extra: { token?
 
 // ---- slash-command arguments ----------------------------------------------------------------------------------
 
-/** `/devorch-watch [runId] [baseUrl]`. */
-export function parseWatchArgs(args: string): { list: true } | { list: false; runId: string; baseUrl: string | null } | { error: string } {
-  const words = args.trim().split(/\s+/).filter((w) => w.length > 0)
-  if (words.length === 0) return { list: true }
-  const [runId, baseUrl] = words
-  if (!isRunId(runId)) return { error: 'usage: /devorch-watch [runId] [baseUrl]' }
-  if (baseUrl !== undefined && !isBaseUrl(baseUrl)) return { error: 'baseUrl must be an http(s) URL' }
-  return { list: false, runId: runId.toLowerCase(), baseUrl: baseUrl ?? null }
+/**
+ * What `/devorch-watch` or `/devorch-unwatch` names: a run id the caller already knows is one (the tool's `{runId}`),
+ * a work item by slug (or by id when known), or a bare GUID the probe must resolve (TQ-1).
+ */
+export type WatchTarget =
+  | { kind: 'run'; runId: string }
+  | { kind: 'workItem'; key: string }
+  | { kind: 'guid'; id: string }
+
+/** A slug is a work item; a GUID is probed (it may be a work item id or a run id). */
+export function targetOf(word: string): WatchTarget | null {
+  if (RUN_ID.test(word)) return { kind: 'guid', id: word.toLowerCase() }
+  if (SLUG.test(word)) return { kind: 'workItem', key: word.toLowerCase() }
+  return null
 }
 
-/** `/devorch-unwatch <runId|all>`. */
-export function parseUnwatchArgs(args: string): { all: true } | { all: false; runId: string } | { error: string } {
+/** `/devorch-watch [slug|id|runId] [baseUrl]`. */
+export function parseWatchArgs(args: string): { list: true } | { list: false; target: WatchTarget; baseUrl: string | null } | { error: string } {
+  const words = args.trim().split(/\s+/).filter((w) => w.length > 0)
+  if (words.length === 0) return { list: true }
+  const [word = '', baseUrl] = words
+  const target = targetOf(word)
+  if (!target || words.length > 2) return { error: 'usage: /devorch-watch [slug|id|runId] [baseUrl]' }
+  if (baseUrl !== undefined && !isBaseUrl(baseUrl)) return { error: 'baseUrl must be an http(s) URL' }
+  return { list: false, target, baseUrl: baseUrl ?? null }
+}
+
+/** `/devorch-unwatch <slug|id|runId|all>`. A GUID matches a watched run or a watched work item's id. */
+export function parseUnwatchArgs(args: string): { all: true } | { all: false; target: WatchTarget } | { error: string } {
   const word = args.trim()
   if (word === 'all') return { all: true }
-  if (isRunId(word)) return { all: false, runId: word.toLowerCase() }
-  return { error: 'usage: /devorch-unwatch <runId|all>' }
+  const target = targetOf(word)
+  if (target) return { all: false, target }
+  return { error: 'usage: /devorch-unwatch <slug|id|runId|all>' }
+}
+
+/** Which watched keys an unwatch target names: a run id, or a work item by its key, slug or id. */
+export function matchingWatches(
+  watches: readonly { key: string; kind: WatchKind; runId?: string; slug?: string | null; workItemId?: string | null }[],
+  target: WatchTarget,
+): string[] {
+  const t = target.kind === 'run' ? target.runId : target.kind === 'guid' ? target.id : target.key
+  const want = t.toLowerCase()
+  return watches
+    .filter((w) => w.kind === 'run'
+      ? target.kind !== 'workItem' && w.runId?.toLowerCase() === want
+      : target.kind !== 'run' && [w.key.slice(3), w.slug, w.workItemId].some((v) => typeof v === 'string' && v.toLowerCase() === want))
+    .map((w) => w.key)
+}
+
+/**
+ * How `/devorch-watch <word>` proceeds, before any process runs: a slug needs the work-item feature (AC-6, refused
+ * with a slug reply otherwise); a GUID is probed only when the CLI can watch work items, else it is a run id as before.
+ */
+export function planWatch(target: WatchTarget, features: readonly string[]):
+  | { kind: 'run'; runId: string } | { kind: 'workItem'; key: string } | { kind: 'probe'; id: string } | { kind: 'refuse'; text: string } {
+  const workItems = canWatchWorkItems(features)
+  if (target.kind === 'run') return { kind: 'run', runId: target.runId }
+  if (target.kind === 'workItem') return workItems ? { kind: 'workItem', key: target.key } : { kind: 'refuse', text: workItemToastText(target.key, 'old-cli') }
+  return workItems ? { kind: 'probe', id: target.id } : { kind: 'run', runId: target.id }
 }
 
 // ---- the status surface's adapter data (DEV-165 phase 2) --------------------------------------------------------

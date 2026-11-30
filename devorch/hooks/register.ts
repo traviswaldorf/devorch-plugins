@@ -16,6 +16,9 @@ import {
   type WatchEntry,
   CONTEXT_TIMEOUT_MS, DEFAULT_TOGGLES, STATUS_VIEW_KEY, applyToggle, canLookUpSlug, claimsCurrent, contextArgv,
   nextStepClock, parseStatusArgs, projectSlug, restoreToggles, runToastText, togglesText, type StepClock, type ToggleName,
+  PROBE_TIMEOUT_MS, WORK_ITEM_WATCH_FEATURE, isRunId, afterWorkItemExit, canWatchWorkItems, isWorkItemKey, matchingWatches,
+  onWorkItemLine, planWatch, probeArgv, probeOutcome, underCap, watchKeyOf, workItemToastText, workItemWaitArgv,
+  workItemWatchArgv, latestFor, unwatchReplyText, type ProbeOutcome, type StoppedWatch,
 } from './supervision.ts'
 import { composeStatus, finishedToastText, timerWanted, type ComposeInput, type SlugState, type ViewToggles } from './status-compose.ts'
 import { bandRow, isVsCodeSurface, statusLineText } from './band-model.ts'
@@ -42,6 +45,8 @@ const bandAtom = atom({ plugin: 'devorch', key: 'band' }, null)
  * - no blocker or question text in the status line, toasts, tool results, command replies or the log (CC-4, D19);
  * - no wake inside a main-loop turn or within SETTLE_MS of its end (CC-5), none while the Stop-hook host is armed (CC-6);
  * - one long-lived `devorch run watch` child per watched run on rungs 1-2, zero processes per event (AC-4);
+ * - a work-item watch (DEV-168) runs one long-lived `devorch work-item watch` child, follows run switches through one
+ *   `onRunSwitch`, never wakes the session (TQ-3) and names only the slug in replies, toasts and the band (AC-7);
  * - the mod reaches the server only through the CLI's argv and stdout: no HTTP call, no token.
  *
  * Spike-conditional branches (design-L0): this file implements the DEFAULT branch of each row (no console flash on
@@ -57,6 +62,13 @@ const FIRST_SIGNAL_MS = 5_000
 
 type Run = {
   entry: WatchEntry
+  /** The map key (`watchKeyOf`): the run id for a run watch, `wi:<key>` for a work-item watch. */
+  key: string
+  /** A work-item watch's current run, as far as its lines tell (null before the first line or with no run); for a run
+   * watch, its run. In memory only. */
+  currentRunId: string | null
+  /** A work-item watch's item ExternalId once a line named it (matches `/devorch-unwatch <id>`); null otherwise. */
+  workItemId: string | null
   ladder: LadderState
   latest: PlatformEventEnvelope | null
   lastToken: string | null
@@ -85,12 +97,24 @@ type Run = {
   lastRttMs: number | null
 }
 
+/** A work-item watch's display name: its slug (always known: from the key, the probe or a line). */
+function itemSlug(run: Run): string {
+  return run.slug.kind === 'ok' ? run.slug.slug : 'the work item'
+}
+
 type Cli = { ok: boolean; reason: string; exe: string | null; version: string | null; features: string[] }
 
 /** The host-calling operations the session.start hook builds; the other hooks call these. */
 type Ops = {
   watch: (runId: string, baseUrl: unknown, lastToken?: string | null) => Promise<Run>
-  unwatch: (runId: string) => Promise<void>
+  /** A work-item watch by slug or id (DEV-168); `slug` is the display name when the key is an id. */
+  watchWorkItem: (key: string, slug: string | null, baseUrl: unknown, lastToken?: string | null) => Promise<Run>
+  /** The one non-parking probe that tells a work item id from a run id (TQ-1). */
+  probe: (id: string, baseUrl: unknown) => Promise<ProbeOutcome>
+  /** Handshake once when the CLI is not known yet, so the features list is current. */
+  ensureCli: () => Promise<void>
+  /** Stop a watch by its map key. */
+  unwatch: (key: string) => Promise<void>
   firstSignal: (run: Run) => Promise<void>
   evaluateAll: () => void
   answer: (slug: string, blockerRef: string, text: string) => Promise<string>
@@ -170,8 +194,14 @@ export const register: Register = (on, options) => {
       lastDecision: diag.decision ?? null,
       lastSubmit: diag.submit ?? null,
       runs: [...runs.values()]
-        .filter((r) => !runId || r.entry.runId === runId)
-        .map((r) => ({ ...runStatus({ runId: r.entry.runId, baseUrl: r.entry.baseUrl, pendingWake: r.pendingWake, latest: r.latest, ladder: r.ladder, claim: r.claim }), healthy: healthOf(r).healthy })),
+        .filter((r) => !runId || r.key === runId)
+        .map((r) => ({
+          kind: r.entry.kind,
+          ...(r.entry.kind === 'workItem' ? { workItem: r.entry.slug } : {}),
+          ...runStatus({ runId: r.currentRunId ?? '', baseUrl: r.entry.baseUrl, pendingWake: r.pendingWake, latest: r.latest, ladder: r.ladder, claim: r.claim }),
+          ...(r.currentRunId === null ? { runId: null } : {}),
+          healthy: healthOf(r).healthy,
+        })),
     }
   }
 
@@ -282,6 +312,8 @@ export const register: Register = (on, options) => {
     }
 
     function checkHandBack(run: Run): void {
+      if (run.entry.kind !== 'run') return // a work-item watch never wakes the session (TQ-3)
+      const runId = run.entry.runId
       const nowHealthy = healthOf(run).healthy
       if (nowHealthy) {
         run.handedBack = false
@@ -290,7 +322,7 @@ export const register: Register = (on, options) => {
       if (modWakes(settings.wakeMode) && handBackWake({ reportedHealthy: run.reportedHealthy, nowHealthy, stopHookArmed, handedBack: run.handedBack })) {
         run.handedBack = true
         run.reportedHealthy = false
-        $.clock.after(0, () => void submit(run.entry.runId, 'hand-back', null))
+        $.clock.after(0, () => void submit(runId, 'hand-back', null))
       }
     }
 
@@ -312,9 +344,11 @@ export const register: Register = (on, options) => {
     }
 
     function evaluate(run: Run): void {
-      if (run.stopped) return
+      // A work-item watch updates the band and toasts only; it never wakes the session (TQ-3, AC-14, G-22).
+      if (run.stopped || run.entry.kind !== 'run') return
+      const runId = run.entry.runId
       const decision = decideWake({
-        watchedRunId: run.entry.runId,
+        watchedRunId: runId,
         turnRunning,
         idleForMs: idleForMs(),
         stopHookArmed,
@@ -326,12 +360,12 @@ export const register: Register = (on, options) => {
       })
       diag.decision = { at: now(), wake: decision.wake, ...(decision.wake ? { why: decision.why } : { reason: decision.reason }) }
       if (decision.wake) {
-        if (wakeInFlight && wakeInFlight !== run.entry.runId) {
-          if (!queue.includes(run.entry.runId)) queue.push(run.entry.runId)
+        if (wakeInFlight && wakeInFlight !== runId) {
+          if (!queue.includes(runId)) queue.push(runId)
           return
         }
         const why = decision.why
-        $.clock.after(0, () => void submit(run.entry.runId, 'wake', why))
+        $.clock.after(0, () => void submit(runId, 'wake', why))
       } else if (decision.retryInMs !== undefined) {
         $.clock.after(decision.retryInMs, () => evaluate(run))
       }
@@ -339,7 +373,7 @@ export const register: Register = (on, options) => {
 
     async function submit(runId: string, why: 'wake' | 'hand-back', wakeWhy: string | null): Promise<void> {
       const run = runs.get(runId)
-      if (!run) return
+      if (!run || run.entry.kind !== 'run') return
       diag.submit = { at: now(), stage: 'entered' }
       stopHookArmed = await $.fs.exists(`${cwd}/${STOP_HOOK_MARKER}`).catch(() => false)
       diag.submit = { at: now(), stage: 'marker-checked' }
@@ -391,7 +425,7 @@ export const register: Register = (on, options) => {
       const r = afterWakeExpired(wakeHealth)
       wakeHealth = { misses: r.misses, wakeBroken: r.wakeBroken }
       $.ui.toast(r.toast)
-      log(run.entry.runId, 'wake-expired')
+      log(run.key, 'wake-expired')
       redraw()
       if (r.reevaluate) evaluate(run)
       checkHandBack(run)
@@ -403,13 +437,14 @@ export const register: Register = (on, options) => {
       const envelope = parseEnvelope(line)
       if (!envelope || run.stopped) return
       run.lastEventAt = now()
+      if (run.entry.kind === 'workItem') return onWorkItemEnvelope(run, envelope)
       const d = dedupe(run.lastToken, envelope)
       if (!d.dispatch) return
       if (d.lastToken !== run.lastToken) {
         run.lastToken = d.lastToken
         void persist()
       }
-      log(run.entry.runId, 'line', { token: tokenOf(envelope), rung: run.ladder.rung })
+      log(run.key, 'line', { token: tokenOf(envelope), rung: run.ladder.rung })
       signalFirst(run)
 
       let terminal: 'none' | 'seen' | 'wake' = 'none'
@@ -424,7 +459,7 @@ export const register: Register = (on, options) => {
           run.expiry?.cancel()
           run.expiry = null
           wakeHealth = afterWakeClaimed(wakeHealth)
-          log(run.entry.runId, 'wake-claimed', { token: run.lastToken })
+          log(run.key, 'wake-claimed', { token: run.lastToken })
         }
         terminal = terminalAction(envelope, turnRunning, idleForMs())
       }
@@ -432,10 +467,49 @@ export const register: Register = (on, options) => {
       await dispatcher.dispatch(envelope)
       if (terminal === 'seen') {
         $.ui.toast(finishedToastText(await settledSlug(run), run.latest ? positionOf(run.latest) : null))
-        await unwatch(run.entry.runId)
+        await unwatch(run.key)
         return
       }
       evaluate(run)
+    }
+
+    /**
+     * One line of a work-item watch (DEV-168): the pure reducer decides; this only applies it. The current run's
+     * position feeds the band like a run watch's; a run going terminal is just a position (the watch keeps
+     * following the item); archived ends the watch with a slug toast. No wake, no claim, no run context.
+     */
+    async function onWorkItemEnvelope(run: Run, envelope: PlatformEventEnvelope): Promise<void> {
+      if (run.entry.kind !== 'workItem') return
+      const a = onWorkItemLine({ runId: run.currentRunId, lastToken: run.lastToken }, envelope)
+      if (a.kind === 'skip') return
+      run.lastToken = a.token
+      run.workItemId = a.workItemId
+      if (run.entry.slug !== a.slug) run.entry = { ...run.entry, slug: a.slug }
+      run.slug = { kind: 'ok', slug: a.slug }
+      void persist()
+      log(run.key, 'line', { token: a.token, rung: run.ladder.rung })
+      signalFirst(run)
+      if (a.runSwitched) onRunSwitch(run)
+      run.currentRunId = a.runId
+      run.latest = a.latest
+      run.step = nextStepClock(run.step, a.latest ? positionOf(a.latest) : null, now())
+      redraw()
+      // The hook gets the same run.position envelope the band reads (none with no current run), never the
+      // work-item.position line, so a work-item watch looks to it exactly like a run watch.
+      if (a.latest) await dispatcher.dispatch(a.latest)
+      if (a.toast) $.ui.toast(a.toast)
+      if (a.unwatch) await unwatch(run.key)
+    }
+
+    /** The one place a work-item watch moves to a new run (AC-1, G-16): the band row starts over on the new run (its
+     * step clock and any per-run session state are dropped); the reducer's toast names the slug. */
+    function onRunSwitch(run: Run): void {
+      run.step = null
+      run.claim = NO_CLAIM
+      run.pendingWake = false
+      run.expiry?.cancel()
+      run.expiry = null
+      log(run.key, 'run-switch')
     }
 
     // ---- the source ladder (D4, D5) ----------------------------------------------------------------------------
@@ -444,7 +518,7 @@ export const register: Register = (on, options) => {
       const before = run.ladder.rung
       run.ladder = ladder
       if (ladder.rung !== before) {
-        log(run.entry.runId, 'rung', { rung: ladder.rung })
+        log(run.key, 'rung', { rung: ladder.rung })
         if (ladder.rung >= 3) $.ui.toast(runToastText(run.slug, ladder.reason))
       }
       redraw()
@@ -460,9 +534,12 @@ export const register: Register = (on, options) => {
         const heal = $.clock.after(HEAL_MS, () => setLadder(run, afterHealthyChild(run.ladder)))
         let code: number | null = null
         try {
-          const child = $.process.spawn({ argv: watchArgv(exe, run.entry.runId, run.entry.baseUrl, run.lastToken) })
+          const argv = run.entry.kind === 'run'
+            ? watchArgv(exe, run.entry.runId, run.entry.baseUrl, run.lastToken)
+            : workItemWatchArgv(exe, run.entry.key, run.entry.baseUrl, run.lastToken, settings.watchTransport)
+          const child = $.process.spawn({ argv })
           run.child = child
-          log(run.entry.runId, 'spawn', { rung: run.ladder.rung })
+          log(run.key, 'spawn', { rung: run.ladder.rung })
           const splitter = new LineSplitter()
           for (;;) {
             const piece = await child.next()
@@ -481,18 +558,30 @@ export const register: Register = (on, options) => {
           run.child = null
         }
         if (run.stopped) return
-        log(run.entry.runId, 'exit', { exitCode: code, rung: run.ladder.rung })
+        log(run.key, 'exit', { exitCode: code, rung: run.ladder.rung })
         signalFirst(run)
-        if (code === 0) {
-          $.ui.toast(finishedToastText(await settledSlug(run), run.latest ? positionOf(run.latest) : null))
-          await unwatch(run.entry.runId)
-          return
-        }
         const before = run.ladder
-        setLadder(run, afterWatchExit(before, code, now()))
+        if (run.entry.kind === 'workItem') {
+          // 66: deleted or not in the active workspace; 0: archived. Both stop the watch with a slug toast (AC-14).
+          const after = afterWorkItemExit(before, code, run.entry.slug, now())
+          if (after.unwatch) {
+            $.ui.toast(after.toast)
+            await unwatch(run.key)
+            return
+          }
+          setLadder(run, after.ladder)
+        } else {
+          if (code === 0) {
+            $.ui.toast(finishedToastText(await settledSlug(run), run.latest ? positionOf(run.latest) : null))
+            await unwatch(run.key)
+            return
+          }
+          setLadder(run, afterWatchExit(before, code, now()))
+        }
         if (isFreeUpdateRespawn(before, run.ladder, code)) {
           // DEV-167 A6: devorch was updated. Re-handshake (version, features, band), then respawn at once through the
-          // launcher, which now runs the new version; --since keeps the position (run.lastToken).
+          // launcher, which now runs the new version; --since keeps the position (run.lastToken). A run watch and a
+          // work-item watch (DEV-168 AC-14) restart the same way.
           await handshake()
           if (!cli.ok) return offline(run)
           continue
@@ -518,7 +607,9 @@ export const register: Register = (on, options) => {
         let exitCode = 75
         let stdout = ''
         try {
-          const argv = waitArgv(exe, run.entry.runId, run.entry.baseUrl, run.lastToken, settings.longPollSeconds)
+          const argv = run.entry.kind === 'run'
+            ? waitArgv(exe, run.entry.runId, run.entry.baseUrl, run.lastToken, settings.longPollSeconds)
+            : workItemWaitArgv(exe, run.entry.key, run.entry.baseUrl, run.lastToken, settings.longPollSeconds)
           const started = now()
           const r = await $.process.run(argv, { timeoutMs: pollTimeoutMs(settings.longPollSeconds) })
           run.lastRttMs = now() - started
@@ -529,6 +620,11 @@ export const register: Register = (on, options) => {
         }
         if (run.stopped) return
         signalFirst(run)
+        if (run.entry.kind === 'workItem' && exitCode === 66) {
+          $.ui.toast(workItemToastText(itemSlug(run), 'not-found'))
+          await unwatch(run.key)
+          return
+        }
         const outcome = afterPoll(exitCode, failures)
         if (outcome.kind === 'line') {
           failures = 0
@@ -561,8 +657,9 @@ export const register: Register = (on, options) => {
       if (run.stopped) return
       await handshake()
       if (!cli.ok) return offline(run)
+      if (run.entry.kind === 'workItem' && !canWatchWorkItems(cli.features)) return offline(run)
       // The watch started offline, so its slug lookup never ran: run it once now.
-      if (run.slug.kind === 'pending' && !slugAsked.has(run)) void lookUpSlug(run)
+      if (run.entry.kind === 'run' && run.slug.kind === 'pending' && !slugAsked.has(run)) void lookUpSlug(run)
       setLadder(run, { rung: 1, restarts: 0, reason: 'watching' })
       void superviseWatch(run)
     }
@@ -638,7 +735,8 @@ export const register: Register = (on, options) => {
         return existing
       }
       const run: Run = {
-        entry: { runId, baseUrl: await defaultBaseUrl(baseUrl), addedAt: now() },
+        entry: { kind: 'run', runId, baseUrl: await defaultBaseUrl(baseUrl), addedAt: now() },
+        key: runId, currentRunId: runId, workItemId: null,
         ladder: { rung: 1, restarts: 0, reason: 'watching' },
         latest: null, lastToken, pendingWake: false, claim: NO_CLAIM, expiry: null, retry: null, child: null, stopped: false,
         reportedHealthy: false, handedBack: false, firstSignal: [], sawFirst: false, retryWatch: false,
@@ -654,6 +752,66 @@ export const register: Register = (on, options) => {
         void superviseWatch(run)
       } else offline(run)
       return run
+    }
+
+    /** The watch of a work item already watched under this key, slug or id, if any. */
+    function watchedWorkItem(key: string, slug: string | null): Run | undefined {
+      const want = [key, slug].filter((v): v is string => typeof v === 'string').map((v) => v.toLowerCase())
+      return runs.get(`wi:${key.toLowerCase()}`) ?? [...runs.values()].find((r) => {
+        const e = r.entry
+        return e.kind === 'workItem' && want.some((w) => w === e.slug.toLowerCase() || w === r.workItemId || w === e.key)
+      })
+    }
+
+    /**
+     * A work-item watch (DEV-168): one `devorch work-item watch` child that follows whichever run is current. The slug
+     * names it everywhere (AC-7); no `run context` lookup runs (the lines carry the slug). Refused offline, with no
+     * spawn, when the CLI does not advertise work-item-watch (AC-6).
+     */
+    async function watchWorkItem(rawKey: string, slug: string | null, baseUrl: unknown, lastToken: string | null = null): Promise<Run> {
+      const key = rawKey.toLowerCase()
+      const existing = watchedWorkItem(key, slug)
+      if (existing) {
+        if (existing.ladder.rung === 4) void retryOffline(existing)
+        return existing
+      }
+      // A GUID key is shown by the slug its probe found; it is never a display name (AC-7).
+      if (slug === null && isRunId(key)) throw new Error('a work item id needs its slug (probe it first)')
+      const shown = slug ?? key
+      const entry = { kind: 'workItem' as const, key, slug: shown, baseUrl: await defaultBaseUrl(baseUrl), addedAt: now() }
+      const run: Run = {
+        entry, key: watchKeyOf(entry), currentRunId: null, workItemId: null,
+        ladder: { rung: 1, restarts: 0, reason: 'watching' },
+        latest: null, lastToken, pendingWake: false, claim: NO_CLAIM, expiry: null, retry: null, child: null, stopped: false,
+        reportedHealthy: false, handedBack: false, firstSignal: [], sawFirst: false, retryWatch: false,
+        slug: { kind: 'ok', slug: shown }, slugLookup: null, step: null, lastEventAt: null, lastRttMs: null,
+      }
+      runs.set(run.key, run)
+      await persist()
+      log(run.key, 'watch')
+      redraw()
+      if (!cli.ok) await handshake()
+      if (cli.ok && canWatchWorkItems(cli.features)) void superviseWatch(run)
+      else {
+        if (cli.ok) setLadder(run, { rung: 4, restarts: 0, reason: `devorch CLI lacks ${WORK_ITEM_WATCH_FEATURE} (update it)` })
+        offline(run)
+      }
+      return run
+    }
+
+    async function probe(id: string, baseUrl: unknown): Promise<ProbeOutcome> {
+      const exe = cli.exe
+      if (!exe) return { kind: 'error', reason: cli.reason }
+      try {
+        const r = await $.process.run(probeArgv(exe, id, await defaultBaseUrl(baseUrl)), { timeoutMs: PROBE_TIMEOUT_MS })
+        return probeOutcome(r.exitCode, r.stdout)
+      } catch (error) {
+        return { kind: 'error', reason: error instanceof Error && error.message.startsWith('DevOrch settings') ? error.message : 'the id check could not run' }
+      }
+    }
+
+    async function ensureCli(): Promise<void> {
+      if (!cli.ok) await handshake()
     }
 
     /**
@@ -678,6 +836,7 @@ export const register: Register = (on, options) => {
 
     async function lookUpSlugOnce(run: Run): Promise<void> {
       slugAsked.add(run)
+      if (run.entry.kind !== 'run') return // a work-item watch has its slug from its key and lines
       const exe = cli.exe
       if (!exe || !cli.ok || !canLookUpSlug(cli.features)) {
         run.slug = { kind: 'failed' }
@@ -696,7 +855,7 @@ export const register: Register = (on, options) => {
       }
       run.slug = slug
       if (run.stopped) return
-      log(run.entry.runId, slug.kind === 'ok' ? 'slug' : 'slug-failed')
+      log(run.key, slug.kind === 'ok' ? 'slug' : 'slug-failed')
       redraw()
     }
 
@@ -712,13 +871,13 @@ export const register: Register = (on, options) => {
       }
     }
 
-    async function unwatch(rawRunId: string): Promise<void> {
-      const runId = rawRunId.toLowerCase()
-      const run = runs.get(runId)
+    async function unwatch(rawKey: string): Promise<void> {
+      const key = rawKey.toLowerCase()
+      const run = runs.get(key)
       if (!run) return
       await stop(run)
-      runs.delete(runId)
-      log(runId, 'unwatch')
+      runs.delete(key)
+      log(key, 'unwatch')
       await persist()
       redraw()
     }
@@ -767,7 +926,10 @@ export const register: Register = (on, options) => {
       let stdout: string | null = null
       try {
         const started = now()
-        const r = await $.process.run(versionArgv(resolved.exe), { timeoutMs: 15_000 })
+        // The same settings layers as config get (AC-19); a CLI that refuses them (older than the global settings
+        // options) is asked plainly, so its version still reaches the floor check and the upgrade hint.
+        let r = await $.process.run(versionArgv(resolved.exe, cwd, options as Record<string, unknown> | undefined), { timeoutMs: 15_000 })
+        if (r.exitCode !== 0) r = await $.process.run(versionArgv(resolved.exe), { timeoutMs: 15_000 })
         handshakeRttMs = now() - started
         stdout = r.exitCode === 0 ? r.stdout : null
       } catch {
@@ -825,7 +987,7 @@ export const register: Register = (on, options) => {
 
     function claim(run: Run, action: 'claimed' | 'handback', instructionId: string): void {
       run.claim = action === 'claimed' ? afterClaimed(run.claim, instructionId, run.latest) : afterHandback(run.claim, instructionId)
-      log(run.entry.runId, action, { token: run.claim.submittedForToken })
+      log(run.key, action, { token: run.claim.submittedForToken })
       redraw()
     }
 
@@ -836,7 +998,7 @@ export const register: Register = (on, options) => {
         run.expiry?.cancel()
         run.expiry = null
         wakeHealth = afterWakeClaimed(wakeHealth)
-        log(run.entry.runId, 'wake-consumed', { token: run.lastToken })
+        log(run.key, 'wake-consumed', { token: run.lastToken })
       }
     }
 
@@ -852,7 +1014,7 @@ export const register: Register = (on, options) => {
       }
     }
 
-    ops = { watch, unwatch, firstSignal, evaluateAll, answer, claim, mainTurnStarted, setToggle, redraw, shutdown }
+    ops = { watch, watchWorkItem, probe, ensureCli, unwatch, firstSignal, evaluateAll, answer, claim, mainTurnStarted, setToggle, redraw, shutdown }
 
     let settingsPoll: Timer | null = null
 
@@ -883,7 +1045,9 @@ export const register: Register = (on, options) => {
             'ScheduleWakeup with wake.fallbackWakeupSeconds; "unavailable": wakeMode push but the companion is ' +
             'unhealthy, report and stop), plus healthy, config and each watched run\'s rung, control, lease and open ' +
             'blocker refs. watch {runId, baseUrl?}: arm the watch for a run this session drives (answers after the ' +
-            'first event, at most 5 s, with the same wake field). unwatch {runId}: stop. claimed {runId, ' +
+            'first event, at most 5 s, with the same wake field). watch {workItem, baseUrl?}: follow a work item (slug ' +
+            'or id) across its runs for the status band only; it never wakes the session. unwatch {runId} or ' +
+            '{workItem}: stop. claimed {runId, ' +
             'instructionId}: call right after get_next_instruction returns CONTINUE, so that a blocker answered on ' +
             'this session\'s own lease wakes it. handback {runId, instructionId}: call right after ' +
             'apply_instruction_result.',
@@ -892,14 +1056,15 @@ export const register: Register = (on, options) => {
             properties: {
               action: { type: 'string', enum: ['status', 'watch', 'unwatch', 'claimed', 'handback'] },
               runId: { type: 'string', description: 'SdlcRun external id (GUID).' },
+              workItem: { type: 'string', description: 'A work item slug or external id (GUID), for watch and unwatch; display only, never wakes.' },
               instructionId: { type: 'string', description: 'The instruction id (GUID), for claimed and handback.' },
               baseUrl: { type: 'string', description: 'The DevOrch API base URL the run lives on, when not the default.' },
             },
             required: ['action'],
           },
         })],
-        ['/devorch-watch', () => $.command.register({ name: 'devorch-watch', description: 'Watch a DevOrch run (no argument: list watched runs).', argumentHint: '[runId] [baseUrl]', immediate: true })],
-        ['/devorch-unwatch', () => $.command.register({ name: 'devorch-unwatch', description: 'Stop watching a DevOrch run.', argumentHint: '<runId|all>', immediate: true })],
+        ['/devorch-watch', () => $.command.register({ name: 'devorch-watch', description: 'Watch a DevOrch work item (slug or id: follows its runs) or one run (no argument: list watches).', argumentHint: '[slug|id|runId] [baseUrl]', immediate: true })],
+        ['/devorch-unwatch', () => $.command.register({ name: 'devorch-unwatch', description: 'Stop watching a DevOrch work item or run.', argumentHint: '<slug|id|runId|all>', immediate: true })],
         ['/devorch-answer', () => $.command.register({ name: 'devorch-answer', description: 'Answer an open DevOrch blocker.', argumentHint: '<slug> <ref> <answer...>', immediate: true })],
         ['/devorch-status', () => $.command.register({ name: 'devorch-status', description: 'Show or set the DevOrch status view: the step timer and the debug strip.', argumentHint: '[timer|debug] [on|off]', immediate: true })],
       ]
@@ -933,7 +1098,10 @@ export const register: Register = (on, options) => {
       const held = await $.state.get({ plugin: 'devorch', key: 'watched' }).catch(() => ({ value: undefined }))
       // No --since on restore: the session lost `latest` with the reload, so it needs the current position now,
       // not the next change (a parked run would otherwise leave the restored watch with nothing to wake on).
-      for (const entry of restoreWatched(held.value)) await watch(entry.runId, entry.baseUrl, null)
+      for (const entry of restoreWatched(held.value)) {
+        if (entry.kind === 'run') await watch(entry.runId, entry.baseUrl, null)
+        else await watchWorkItem(entry.key, entry.slug, entry.baseUrl, null)
+      }
       redraw()
     })()
     return started
@@ -985,7 +1153,7 @@ export const register: Register = (on, options) => {
       ...beneath,
       devorch: {
         on: (pattern: string, handler: (envelope: PlatformEventEnvelope) => void | Promise<void>) => dispatcher.on(pattern, handler),
-        latest: (runId: string) => runs.get(runId.toLowerCase())?.latest ?? null,
+        latest: (runId: string) => latestFor([...runs.values()].map((r) => ({ kind: r.entry.kind, key: r.key, currentRunId: r.currentRunId, latest: r.latest })), runId),
         status: () => statusObject() as never,
       },
     }
@@ -994,16 +1162,46 @@ export const register: Register = (on, options) => {
   // ---- the model tool (D6, D16) ---------------------------------------------------------------------------------
 
   on('tool.run', { tool: TOOL }, async ($, e) => {
-    const raw = e as unknown as { action?: unknown; runId?: unknown; baseUrl?: unknown; instructionId?: unknown }
+    const raw = e as unknown as { action?: unknown; runId?: unknown; baseUrl?: unknown; instructionId?: unknown; workItem?: unknown }
     const input = { ...raw, runId: typeof raw.runId === 'string' ? raw.runId.toLowerCase() : raw.runId }
     const reply = (value: unknown) => ({ result: JSON.stringify(value) }) as never
     if (input.action === 'status') {
       const runId = typeof input.runId === 'string' ? input.runId : undefined
       const value = statusObject(runId)
-      if (value.healthy === true) for (const r of runs.values()) if (!runId || r.entry.runId === runId) r.reportedHealthy = true
+      if (value.healthy === true) for (const r of runs.values()) if (!runId || r.key === runId) r.reportedHealthy = true
       return reply(value)
     }
     if (!ops) return reply({ watching: false, healthy: false, reason: 'companion not started' })
+    // DEV-168: {workItem} follows a work item for the band only (no wake); {runId} below is the step skill's path, unchanged.
+    if ((input.action === 'watch' || input.action === 'unwatch') && input.runId === undefined && input.workItem !== undefined) {
+      if (!isWorkItemKey(input.workItem)) return reply({ watching: false, reason: 'workItem must be a slug or a work item id' })
+      const key = input.workItem.toLowerCase()
+      if (input.action === 'unwatch') {
+        for (const k of matchingWatches(watchList(), { kind: 'workItem', key })) await ops.unwatch(k)
+        return reply({ watching: false })
+      }
+      await ops.ensureCli()
+      if (!canWatchWorkItems(cli.features)) return reply({ watching: false, reason: `devorch CLI lacks ${WORK_ITEM_WATCH_FEATURE}; update it` })
+      const allowed = underCap([...runs.keys()], `wi:${key}`)
+      if (!allowed.ok) return reply({ watching: false, reason: allowed.reason })
+      if (input.baseUrl !== undefined && !isBaseUrl(input.baseUrl)) return reply({ watching: false, reason: 'baseUrl must be an http(s) URL' })
+      // An id is resolved by the same probe as /devorch-watch, so the band shows the slug from the start (AC-7).
+      let slug: string | null = null
+      if (isRunId(key)) {
+        const probed = await ops.probe(key, input.baseUrl)
+        if (probed.kind === 'error') return reply({ watching: false, reason: probed.reason })
+        if (probed.kind === 'run') return reply({ watching: false, reason: 'not a work item in the active workspace' })
+        slug = probed.slug
+      }
+      let run: Run
+      try {
+        run = await ops.watchWorkItem(key, slug, input.baseUrl)
+      } catch (error) {
+        return reply({ watching: false, reason: error instanceof Error ? error.message : 'watch failed' })
+      }
+      await ops.firstSignal(run)
+      return reply({ watching: runs.has(run.key), kind: 'workItem', workItem: run.entry.kind === 'workItem' ? run.entry.slug : null, wakes: false })
+    }
     if (input.action === 'watch') {
       const runId = String(input.runId ?? '')
       const allowed = canWatch([...runs.keys()], runId)
@@ -1036,30 +1234,73 @@ export const register: Register = (on, options) => {
 
   // ---- slash commands -------------------------------------------------------------------------------------------
 
+  /** What `matchingWatches` reads about each watch (no host call). */
+  function watchList(): Parameters<typeof matchingWatches>[0] {
+    return [...runs.values()].map((r) => r.entry.kind === 'run'
+      ? { key: r.key, kind: 'run' as const, runId: r.entry.runId }
+      : { key: r.key, kind: 'workItem' as const, slug: r.entry.slug, workItemId: r.workItemId })
+  }
+
+  /** One `/devorch-watch` list row: a work item by its slug only (AC-7); a run as before. */
+  function listRow(r: Run): string {
+    const p = r.latest ? positionOf(r.latest) : null
+    const tail = `rung ${r.ladder.rung} ${p?.control ?? '-'} blockers ${(p?.openBlockers ?? []).length}`
+    return r.entry.kind === 'workItem' ? `${r.entry.slug} (work item) ${tail}` : `${r.entry.runId} ${r.entry.baseUrl} ${tail}`
+  }
+
   on('command.run', { command: 'devorch-watch' }, async ($, e) => {
     const parsed = parseWatchArgs(e.args)
     if ('error' in parsed) return { text: parsed.error }
     if (parsed.list) {
-      const rows = (statusObject().runs as Record<string, unknown>[]).map((r) => `${r.runId} ${r.baseUrl} rung ${r.rung} ${r.control ?? '-'} blockers ${(r.openBlockers as unknown[]).length}`)
-      return { text: rows.length ? rows.join('\n') : 'Not watching a run. /devorch-watch <runId> [baseUrl]' }
+      const rows = [...runs.values()].map(listRow)
+      return { text: rows.length ? rows.join('\n') : 'Not watching anything. /devorch-watch <slug|id|runId> [baseUrl]' }
     }
     if (!ops) return { text: 'DevOrch companion not started' }
-    const allowed = canWatch([...runs.keys()], parsed.runId)
-    if (!allowed.ok) return { text: `Not watching: ${allowed.reason}` }
+    await ops.ensureCli()
+    let plan = planWatch(parsed.target, cli.features)
+    if (plan.kind === 'refuse') return { text: plan.text }
+    let slug: string | null = null
+    if (plan.kind === 'probe') {
+      // TQ-1: one non-parking read; a work item's id answers 0, anything else in the workspace (a run id) 66.
+      const probed = await ops.probe(plan.id, parsed.baseUrl ?? undefined)
+      if (probed.kind === 'error') return { text: `Not watching: ${probed.reason}` }
+      if (probed.kind === 'run') plan = { kind: 'run', runId: plan.id }
+      else {
+        plan = { kind: 'workItem', key: probed.workItemId }
+        slug = probed.slug
+      }
+    }
+    if (plan.kind === 'run') {
+      const allowed = canWatch([...runs.keys()], plan.runId)
+      if (!allowed.ok) return { text: `Not watching: ${allowed.reason}` }
+      try {
+        const run = await ops.watch(plan.runId, parsed.baseUrl ?? undefined)
+        return { text: `Watching ${run.entry.kind === 'run' ? run.entry.runId : run.key} on ${run.entry.baseUrl}` }
+      } catch (error) {
+        return { text: `Not watching: ${error instanceof Error ? error.message : 'watch failed'}` }
+      }
+    }
+    if (plan.kind !== 'workItem') return { text: 'Not watching' }
+    const name = slug ?? plan.key
+    const allowed = underCap([...runs.keys()], `wi:${plan.key}`)
+    if (!allowed.ok) return { text: `Not watching ${name}: ${allowed.reason}` }
     try {
-      const run = await ops.watch(parsed.runId, parsed.baseUrl ?? undefined)
-      return { text: `Watching ${run.entry.runId} on ${run.entry.baseUrl}` }
+      const run = await ops.watchWorkItem(plan.key, slug, parsed.baseUrl ?? undefined)
+      return { text: workItemToastText(run.entry.kind === 'workItem' ? run.entry.slug : name, 'watching') }
     } catch (error) {
-      return { text: `Not watching: ${error instanceof Error ? error.message : 'watch failed'}` }
+      return { text: `Not watching ${name}: ${error instanceof Error && error.message.startsWith('DevOrch settings') ? error.message : 'watch failed'}` }
     }
   })
 
   on('command.run', { command: 'devorch-unwatch' }, async ($, e) => {
     const parsed = parseUnwatchArgs(e.args)
     if ('error' in parsed) return { text: parsed.error }
-    const ids = parsed.all ? [...runs.keys()] : [parsed.runId]
-    for (const id of ids) await ops?.unwatch(id)
-    return { text: `Stopped watching ${ids.length} run(s)` }
+    const keys = parsed.all ? [...runs.keys()] : matchingWatches(watchList(), parsed.target)
+    const stopped = keys.map((k) => runs.get(k)).filter((r): r is Run => r !== undefined)
+      .map((r): StoppedWatch => (r.entry.kind === 'workItem' ? { kind: 'workItem', slug: r.entry.slug } : { kind: 'run', runId: r.entry.runId }))
+    for (const k of keys) await ops?.unwatch(k)
+    if (!parsed.all && parsed.target.kind === 'workItem' && keys.length === 0) return { text: `Not watching ${parsed.target.key}` }
+    return { text: unwatchReplyText(stopped) }
   })
 
   on('command.run', { command: 'devorch-status' }, async ($, e) => {
