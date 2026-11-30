@@ -88,10 +88,18 @@ hand-back starts **finish**.
    instructionId: <instructionId>
    worktree: <absolute path | none>
    driverId: <this session's bare id, never the "driver:"-prefixed lease holder>
-   Do this step's work, including writing its stage documents under sdlc/<slug>/ and any code changes, then
-   return the result JSON. Parse slot JSON locally before put_step_output; if a store call fails, report its
-   exact text, and don't blame driverId for an opaque failure.
+   Do this step's work and any code changes, store its outputs on the platform with put_step_output, then return
+   the result JSON. Parse slot JSON locally before put_step_output; if a store call fails, report its exact text,
+   and don't blame driverId for an opaque failure.
    ```
+
+   The platform is the only record of a step's outputs. A machine that also wants local copies turns on
+   `sdlc.localDocs`; the devorch MCP server then adds a note to the worker's step tools, so this thread never reads or
+   passes the setting. To fetch a run's or work item's data from the platform, the worker (or a person
+   asking about the run) uses the retrieval map, `reference/retrieval-map.md` in this plugin
+   (`${CLAUDE_PLUGIN_ROOT}/reference/retrieval-map.md`, also printed by `devorch tool map`): which MCP Read tool and
+   which `devorch` command returns runs, artifacts, search, requirements, questions, blockers, decisions, history,
+   traceability and sessions. This thread still reads none of it.
 
    Under `poll`, first schedule a fallback wakeup of `wake.fallbackWakeupSeconds` (1800 by default) in case the
    worker never hands back. Under `push`, schedule nothing: the mod wakes the session if the worker's instruction

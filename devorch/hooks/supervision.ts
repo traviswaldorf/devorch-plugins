@@ -31,6 +31,13 @@ export const CLI_OPTIONS = {
   'config get': ['--json', '--settings-from', '--plugin-option'],
   // Not built by the mod: the plugin's .mcp.json runs it (checked by a test against that file).
   'mcp serve': ['--plugin-option'],
+  // Not built by the mod either: the platform reads an agent may run instead of MCP (DEV-170). Listed so the C# side
+  // fails when one of these options is renamed or removed.
+  'tool list': ['--json', '--base-url'],
+  'tool call': ['--arg', '--json-args', '--render', '--out', '--base-url'],
+  'work-item runs': ['--json', '--base-url'],
+  'artifacts read': ['--key', '--stage', '--step', '--run', '--render', '--cursor', '--no-content', '--json', '--base-url'],
+  'artifacts search': ['--key', '--stage', '--step', '--run', '--json', '--base-url'],
 } as const satisfies Record<string, readonly string[]>
 
 export type CliCommand = keyof typeof CLI_OPTIONS

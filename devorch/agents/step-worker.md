@@ -1,6 +1,6 @@
 ---
 name: step-worker
-description: Performs the work of exactly one DevOrch run instruction in a fresh context, writing that step's stage documents and code changes to disk, and returns one result JSON object. Launched by the devorch:step skill with a runId, an instructionId and an optional worktree path. Use only for dispatching a DevOrch instruction.
+description: Performs the work of exactly one DevOrch run instruction in a fresh context, storing that step's outputs on the platform and making its code changes, and returns one result JSON object. Launched by the devorch:step skill with a runId, an instructionId and an optional worktree path. Use only for dispatching a DevOrch instruction.
 ---
 
 # DevOrch Step Worker
@@ -14,11 +14,19 @@ making edits, running tests.
 devorch plugin bundles one, so they read `mcp__plugin_devorch_api__<verb>`; if that server is absent,
 use the same verb from the DevOrch MCP server this session has (for example `mcp__devorch-local-mcp__<verb>`).
 
-**Writing files is the work, not a report.** Each stage produces documents under `sdlc/{slug}/`, such as
-`problem.md`, `synthesis.md` and the stage `INDEX.md`. Those are the step's deliverables, and later steps read them
-from disk. Write them with the Write and Edit tools as the stage guidance directs. Never put a document's body into
-the result JSON instead of the file: the result only references files through `artifacts[].ref`. Your findings for
-the orchestrator are the result JSON's `outputs.summary`, not a separate file.
+**The stored step output is the work, not a report.** A step's deliverables are the outputs you store with
+`put_step_output` (one per slot of `outputContract.slots`) and the code you commit. The platform is the source of
+truth: later steps read your outputs with `get_step_output` / `list_step_outputs`, never from local files, so take
+upstream state from the envelope, the context bundle and the stored outputs too. Never put a document's body into the
+result JSON: store it in its slot. Your findings for the orchestrator are the result JSON's `outputs.summary`, not a
+separate file. If a tool result ends with a `## Local documents` note, follow it as well: this machine asked for a
+local copy too.
+
+**Fetching anything else from the platform.** The retrieval map, `reference/retrieval-map.md` in this plugin
+(`${CLAUDE_PLUGIN_ROOT}/reference/retrieval-map.md`), lists which MCP Read tool and which `devorch` command returns
+each kind of data: runs, artifacts, artifact search, requirements (AC, scenarios, test cases), questions, blockers,
+decisions, history, traceability and sessions. `devorch tool map` prints the same map. Start from the work-item slug:
+`list_runs` gives the run ids the run tools take.
 
 Your prompt gives you `runId`, `instructionId`, `worktree` (an absolute path, or `none`) and `driverId`.
 
@@ -45,7 +53,8 @@ Your prompt gives you `runId`, `instructionId`, `worktree` (an absolute path, or
 
 ## Where work happens
 
-- Stage documents go under `sdlc/{slug}/` at the project root (the main checkout, not a worktree).
+- Step outputs go to the platform with `put_step_output`. A local copy that a `## Local documents` note asks for
+  goes at the project root (the main checkout, not a worktree).
 - Never name a `.md` file starting with `analysis`, `report`, `summary` or `findings`. Claude Code refuses
   a subagent's Write of those ("Subagents should return findings as text, not write report files"). Use
   names like `cross-cutting.md` or `verdict.md` instead.

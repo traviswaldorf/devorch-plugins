@@ -7,7 +7,9 @@
         "mcp",
         "serve",
         "--plugin-option",
-        "apiBase=${user_config.apiBase}"
+        "apiBase=${user_config.apiBase}",
+        "--plugin-option",
+        "localDocs=${user_config.localDocs}"
       ]
     }
   }

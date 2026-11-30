@@ -1,6 +1,6 @@
 {
   "name": "devorch",
-  "version": "0.45.3",
+  "version": "0.46.0",
   "description": "The devorch plugin: the sdlc-drive and step skills, the step-worker agent and a DevOrch MCP server (the devorch CLI's `mcp serve`), plus the companion mod that watches DevOrch runs and wakes an idle /devorch:step session on platform events instead of ScheduleWakeup polling (wakeMode: auto, push or poll). Status line, /devorch-watch, /devorch-unwatch, /devorch-answer, /devorch-status (step timer and debug strip toggles), the companion tool and a $.devorch event hook for other plugins.",
   "author": {
     "name": "Dev Orchestrator"
@@ -40,6 +40,13 @@
       "type": "string",
       "title": "Long-poll seconds",
       "description": "When the mod's live watch keeps failing it falls back to one-shot long-polls (devorch run wait --seconds N), 5 to 25. Overrides watch.longPollSeconds from the DevOrch settings files. Empty (the default) = use the DevOrch settings files (.devorch/settings.json, .devorch/settings.local.json, ~/.devorch/settings.json; `devorch config get --show-origin` shows what applies).",
+      "required": false,
+      "default": ""
+    },
+    "localDocs": {
+      "type": "string",
+      "title": "Write local SDLC docs",
+      "description": "true or false: whether the step worker on this machine also writes SDLC stage documents under sdlc/<slug>/ (the platform's step outputs are always stored and are the source of truth). Overrides sdlc.localDocs from the DevOrch settings files. Empty (the default) = use the DevOrch settings files (.devorch/settings.json, .devorch/settings.local.json, ~/.devorch/settings.json; `devorch config get --show-origin` shows what applies); unset everywhere means off.",
       "required": false,
       "default": ""
     }
