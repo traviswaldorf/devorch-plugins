@@ -178,9 +178,9 @@ the mod keeps the last good values.
 - **Tool names.** The skills name `mcp__plugin_devorch_api__*` in `allowed-tools` and refer to verbs by
   their bare name in the body ("the DevOrch MCP server's `get_next_instruction`"), so any DevOrch MCP server with the
   same tools also works. Keep the server key `api`: renaming it renames every tool.
-- **Stage work outside the workspace.** The worker follows `execute-instruction` / `evaluate-gate` and the stage skills
-  when the session has them (the DevOrch workspace does); elsewhere it runs the server-assembled step prompt
-  (`get_step_prompt`). Workspace-only steps (worktrees via `scripts/worktree_manage.py`, `app_run.py`, slot rules) are
+- **Stage work comes from the server.** The worker runs every `execute_step` from the server-assembled step prompt
+  (`get_step_prompt`) and judges `evaluate` gates inline; it needs no local stage skills, in or out of the DevOrch
+  workspace. Workspace-only steps (worktrees via `scripts/worktree_manage.py`, `app_run.py`, slot rules) are
   guarded behind "in the DevOrch workspace".
 - The worker's result-schema block is a copy of the workspace-rendered rule (`openapi/result-schema-rule.json`);
   refresh it when that rule changes.

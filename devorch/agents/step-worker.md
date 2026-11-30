@@ -31,13 +31,10 @@ Your prompt gives you `runId`, `instructionId`, `worktree` (an absolute path, or
    that apply). Its `workItem` section lists every BQ/TQ, AC, G and TC key the work item already has: reuse a key
    when you write about the same item, number a new one from `nextKeys`, and never renumber.
 3. **Dispatch on `kind`**, matching case and separators loosely:
-   - `execute_step`: if an `execute-instruction` skill is available in this session, follow it. Otherwise call
-     `get_step_prompt(runId, instructionId)`: the server assembles the full step prompt (stage and step guidance,
-     inputs, each output slot's contract, the postconditions it will check, and the result instructions). Do what it
-     says, using the stage skill named by `spec.skill` (`research-build`, `plan-build`, `implement-build`,
-     `review-build`, `qa-build`) when this session has it, and the prompt's own guidance when it doesn't.
-   - `evaluate`: if an `evaluate-gate` skill is available, follow it. Otherwise judge the gate `spec.check` against
-     the context bundle and the subjects `inputs` reference, and return one `evaluate.result.v1` with
+   - `execute_step`: call `get_step_prompt(runId, instructionId)` and do what it says. The server assembles the
+     full step prompt: stage and step guidance, inputs, each output slot's contract, the postconditions it will
+     check, and the result instructions.
+   - `evaluate`: judge the gate `spec.check` against the context bundle and the subjects `inputs` reference, and return one `evaluate.result.v1` with
      `outputs.verdict` (`approved`, `rejected` or `approvedWithGaps`), `outputs.rationale` and
      `outputs.confidence`. Don't echo or name the boundary: the server resolves it.
    - `record_backedge`: do what `spec` asks and report it as a `record_backedge.result.v1`.
