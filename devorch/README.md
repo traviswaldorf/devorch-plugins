@@ -9,7 +9,7 @@ package (`devorch@devorch-cli`); the **companion** is its mod (`hooks/`), which 
 | `/devorch:step` | `skills/step/` | Process a run's next instruction and keep going; the mod wakes it between instructions (push), or `/loop` does (poll). |
 | `devorch:step-worker` | `agents/step-worker.md` | The subagent that does one instruction's work in a fresh context. |
 | MCP server `api` | `.mcp.json` | `devorch mcp serve`: the CLI's stdio MCP server (full profile, no admin band), started from PATH. Tools read `mcp__plugin_devorch_api__<tool>`. |
-| The companion mod | `hooks/` | Watches a run with `devorch run watch <runId>`, shows its position and open blockers in a status line, and wakes an idle session with `/devorch:step <runId>` the moment the run can move, so an interactive run no longer polls. |
+| The companion mod | `hooks/` | Watches a run with `devorch run watch <runId>`, shows the work item slug, `Stage › Step` and state (open blockers only as a count) in a band above the prompt (connection health right-aligned, only when degraded; the plain text goes to the status line on VS Code, where no band draws), and wakes an idle session with `/devorch:step <runId>` the moment the run can move, so an interactive run no longer polls. |
 
 Everything targets **one backend**: the `apiBase` the DevOrch settings files resolve to (default the hosted API,
 `https://api.devorchestrator.com`). The CLI owns every setting (DEV-112): defaults < `~/.devorch/settings.json` <
@@ -50,7 +50,7 @@ the DevOrch workspace's own `devorch-guard` mod.
    run `/devorch:sdlc-drive <integrationExternalId>`.
 
 After upgrading the CLI, update the plugin to the same version with `devorch plugin install` (it runs
-`claude plugin marketplace update devorch-cli` and `claude plugin update devorch@devorch-cli`). The status line names the
+`claude plugin marketplace update devorch-cli` and `claude plugin update devorch@devorch-cli`). The status band names the
 command whenever the plugin and the CLI versions differ, in either direction.
 
 ### No GitHub SSH key: `CLAUDE_CODE_PLUGIN_PREFER_HTTPS=1`
@@ -128,7 +128,7 @@ branch on:
 | Settings key | Plugin option | Environment | Default | Values |
 |---|---|---|---|---|
 | `apiBase` | `apiBase` | `DEVORCH_API_BASE` | `https://api.devorchestrator.com` | The DevOrch server for the MCP server, watches and answers. |
-| `wake.mode` | `wakeMode` | `DEVORCH_WAKE_MODE` | `auto` | `auto`: push while the companion is healthy, else poll. `push`: the companion only; unhealthy means report and stop, never poll. `poll`: always `/loop` + `ScheduleWakeup`; the mod still shows the status line (with `wake: poll`) but submits no wakes and reports `healthy: false`. |
+| `wake.mode` | `wakeMode` | `DEVORCH_WAKE_MODE` | `auto` | `auto`: push while the companion is healthy, else poll. `push`: the companion only; unhealthy means report and stop, never poll. `poll`: always `/loop` + `ScheduleWakeup`; the mod still shows the status band (with `wake: poll`) but submits no wakes and reports `healthy: false`. |
 | `wake.fallbackWakeupSeconds` | `fallbackWakeupSeconds` | `DEVORCH_FALLBACK_WAKEUP_SECONDS` | `1800` | The safety-net `ScheduleWakeup` under poll while a worker runs, and after a `WAIT` with no `retryAfterSeconds`. 60..3600. |
 | `watch.longPollSeconds` | `longPollSeconds` | `DEVORCH_LONG_POLL_SECONDS` | `25` | The mod's rung-3 fallback (`devorch run wait --seconds N`, used only when the live watch keeps failing). 5..25, the server's limit. |
 
@@ -151,7 +151,7 @@ whose project file differs is asked again, and a headless worker there runs no p
 or with `devorch config set wake.mode poll --scope project` (`--scope local` for `.devorch/settings.local.json`, this
 machine only). The plugin options are left empty by default ("empty = use the DevOrch settings files"); setting one
 overrides the files for the plugin only. The mod re-reads the view about a second after a settings file is saved, with
-no `/plugin configure` or reload. A settings file that does not parse shows its file and line on the status line, and
+no `/plugin configure` or reload. A settings file that does not parse shows its file and line on the status band, and
 the mod keeps the last good values.
 
 ## Design notes
@@ -226,7 +226,7 @@ the session and a plain `claude` is back on the published plugin, with no uninst
 | Envelope parsing, NDJSON framing, generic event hook, wake decision, source ladder, CLI handshake, band text | `hooks/core.ts` | built, tested |
 | Supervision decisions: exit-code mapping (unknown -> rung 4), rung-3 backoff, heal/retry timers, pending-wake expiry, position dedupe, hand-back wake, terminal rule, watch cap, exe and base-URL resolution, multi-run status, `healthy`, wake settings (env > option > default) and the wake policy | `hooks/supervision.ts` | built, tested |
 | CLI option contract (R12): `test/cli-options.json`, checked by the mod tests and by `CompanionArgvContractTests` (C#) | `test/` | built, tested |
-| `register.ts`: the adapter over `$` (process spawn, turn tracking, `$.command.run`, status line, `/devorch-watch`, `/devorch-unwatch`, `/devorch-answer`, tool `companion`, `$.devorch.on` for other plugins) | `hooks/register.ts` | built; **behaviour unverified until the Windows spike** (DEV-56's `spike-tq27.md` in the workspace's sdlc records) and QA |
+| `register.ts`: the adapter over `$` (process spawn, turn tracking, `$.command.run`, the status band (composed by `status-compose.ts`, laid out by `band-model.ts`, drawn by `hooks/band.tsx` above the prompt; plain status line on VS Code only), `/devorch-watch`, `/devorch-unwatch`, `/devorch-answer`, `/devorch-status`, tool `companion`, `$.devorch.on` for other plugins) | `hooks/register.ts` | built; **behaviour unverified until the Windows spike** (DEV-56's `spike-tq27.md` in the workspace's sdlc records) and QA |
 | `.claude-plugin/plugin.json`, `hooks/hooks.json`, marketplace manifest | `.claude-plugin/`, `../.claude-plugin/` | built |
 | Shipping in the npm and NuGet packages; `CLI_PATHS` and `on.push.paths`; `devorch plugin install` (installs or updates from the public marketplace; `--print` only prints); `devorch mcp serve` with the doc-only global `--plugin-option` / `--settings-root` | CLI | built |
 | Skills `sdlc-drive`, `step`, agent `step-worker`, MCP server `api` | `skills/`, `agents/`, `.mcp.json` | built; live OAuth against the hosted API unverified |
@@ -244,6 +244,20 @@ npm test            # node --test test/*.test.ts (Node >= 22.18 runs the TypeScr
 ```
 
 The hooks use only erasable TypeScript (no enums, no parameter properties) so Node runs them without a build step.
+
+### State vocabulary: keep it in step with the web app
+
+The band's state glyphs, tones and words (`hooks/status-vocab.ts`) are copied from the frontend's step-progress
+vocabulary (`statusWord.ts` STATUS_WORD / TODO_WORD, the `StatusPill.tsx` GLYPH map, `StepProgress.tsx` CURRENT_TONE),
+because the mod cannot import the web app. Two checks keep the copies equal:
+
+- `test/status-vocab.test.ts` (in `npm test`) fails when `hooks/status-vocab.ts` differs from `test/status-vocab.json`.
+- The DevOrch workspace's `uv run scripts/status_vocab_check.py` compares that fixture with the frontend's literals and
+  exits 1 naming each mismatched state (2 when a source file is missing). From a worktree, pass
+  `--frontend <wt>/app/frontend --backend <wt>/app/backend`.
+
+When a state word, glyph or tone changes in the web app, change `status-vocab.ts`, the fixture and the frontend
+together, and run both checks. CI is paused, so nothing runs them for you.
 
 ## Contract with the CLI
 

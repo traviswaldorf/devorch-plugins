@@ -1,3 +1,4 @@
+import { atom, update } from 'claude-code'
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
 import {
@@ -9,10 +10,19 @@ import {
   afterWakeClaimed, afterWakeExpired, afterWakeSubmitted, afterWatchExit, clearsPendingOnTurnStart, isInstructionId,
   answerStdinArgv, canWatch, configGetArgv, dedupe, handBackWake, health, isBaseUrl, logLine, modWakes, nextSettings,
   parseConfigView, parseUnwatchArgs, parseWatchArgs, pollTimeoutMs, resolveExe, respawnDelayMs, restoreWatched, runStatus,
-  SETTINGS_DEBOUNCE_MS, SETTINGS_POLL_MS, settingsHint, settingsSignature, statusLine, terminalAction, tokenOf, UNRESOLVED,
+  SETTINGS_DEBOUNCE_MS, SETTINGS_POLL_MS, settingsHint, settingsSignature, terminalAction, tokenOf, UNRESOLVED,
   updateHint, versionArgv, waitArgv, wakePolicy, watchArgv, type ClaimState, type Settings, type WakeHealth,
   type WatchEntry,
+  CONTEXT_TIMEOUT_MS, DEFAULT_TOGGLES, STATUS_VIEW_KEY, applyToggle, canLookUpSlug, claimsCurrent, contextArgv,
+  nextStepClock, parseStatusArgs, projectSlug, restoreToggles, runToastText, togglesText, type StepClock, type ToggleName,
 } from './supervision.ts'
+import { composeStatus, finishedToastText, timerWanted, type ComposeInput, type SlugState, type ViewToggles } from './status-compose.ts'
+import { bandRow, isVsCodeSurface, statusLineText } from './band-model.ts'
+import { registerBand } from './band.tsx'
+
+/** The band row `hooks/band.tsx` draws above the prompt (same ref there); `redraw` writes it (AC-7). */
+// Literal on purpose (it equals BAND_REF in band-model.ts): the host state scan reads only a literal reference.
+const bandAtom = atom({ plugin: 'devorch', key: 'band' }, null)
 
 /**
  * DevOrch companion mod: the thin host adapter over `$` (DEV-56, design-L0 "Adapter code paths").
@@ -62,6 +72,16 @@ type Run = {
   firstSignal: (() => void)[]
   sawFirst: boolean
   retryWatch: boolean
+  /** The work item slug from the one `run context` lookup per watch (DEV-165 AC-1, AC-16): a short string or nothing. */
+  slug: SlugState
+  /** The in-flight (or settled) slug lookup, so a toast can wait for the name instead of saying `the run`. */
+  slugLookup: Promise<void> | null
+  /** When this session first saw the run's current (nodeId, pass), for the step timer (AC-8). */
+  step: StepClock | null
+  /** When the last envelope line for this run arrived (debug strip). */
+  lastEventAt: number | null
+  /** The duration of the last CLI call the mod made for this run (`run wait` or `run context`), ms (debug strip). */
+  lastRttMs: number | null
 }
 
 type Cli = { ok: boolean; reason: string; exe: string | null; version: string | null; features: string[] }
@@ -77,10 +97,15 @@ type Ops = {
   claim: (run: Run, action: 'claimed' | 'handback', instructionId: string) => void
   /** A main-loop turn started: it consumes any pending wake (C3, G-18). */
   mainTurnStarted: () => void
+  /** `/devorch-status`: set (or flip, `value` null) a view toggle, persist it per user and redraw; returns the reply. */
+  setToggle: (toggle: ToggleName, value: boolean | null) => Promise<string>
+  /** A main-loop turn started or ended: the idle glyph follows it (AC-5). */
+  redraw: () => void
   shutdown: () => Promise<void>
 }
 
 export const register: Register = (on, options) => {
+  registerBand(on)
   const runs = new Map<string, Run>()
   const dispatcher = new EventDispatcher(() => {})
   let ops: Ops | null = null
@@ -89,9 +114,16 @@ export const register: Register = (on, options) => {
   let wakeHealth: WakeHealth = { misses: 0, wakeBroken: false }
   let turnRunning = false
   let lastTurnEnd: number | null = null
+  /** A VS Code surface, positively detected (start surface, roster or attach): no band draws there, so the plain
+   * text goes to `$.ui.status`; everywhere else the status line is cleared (AC-2, AC-7). */
+  let vscode = false
   /** apiBase, wake mode and timing knobs: the CLI's resolved view (`devorch config get --json`), refreshed when a
    * settings file changes. The mod computes no precedence (DEV-112 K12); before the first resolve it knows nothing. */
   let settings: Settings = UNRESOLVED
+  /** The per-user view toggles (`$.store` key statusView), loaded at session start. */
+  let toggles: ViewToggles = DEFAULT_TOGGLES
+  /** The duration of the last CLI handshake (`version --json`), ms: the debug strip's rtt before a run call is timed. */
+  let handshakeRttMs: number | null = null
   /** Diagnostics for the status action: the last wake decision and how far the last submit got. */
   const diag: { decision?: { at: number; wake: boolean; reason?: string; why?: string }; submit?: { at: number; stage: string } } = {}
 
@@ -152,6 +184,7 @@ export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
     const cwd = e.cwd
+    vscode = isVsCodeSurface(e.surface, [])
     const queue: string[] = []
     let pluginRoot = ''
     let dataDir = ''
@@ -190,11 +223,61 @@ export const register: Register = (on, options) => {
 
     // ---- status line and the hand-back wake (D6, D7, D16) ------------------------------------------------------
 
+    /** The 1 s clock for the step timer; at most one handle, owned by syncTimer (AC-17). */
+    let tick: Timer | null = null
+    /** Runs whose slug lookup has been started (one per watch; AC-13). */
+    const slugAsked = new WeakSet<Run>()
+
+    /** What the composer sees: no run, work-item or instruction id goes in, so none can come out (AC-1, AC-15). */
+    function composeInput(): ComposeInput {
+      return {
+        runs: [...runs.values()].map((r) => {
+          const p = r.latest ? positionOf(r.latest) : null
+          return {
+            latest: p,
+            ladder: r.ladder,
+            slug: r.slug,
+            claimedCurrent: claimsCurrent(r.claim, p),
+            firstSeenAt: r.step?.at ?? null,
+            lastEventAt: r.lastEventAt,
+            lastRttMs: r.lastRttMs ?? handshakeRttMs,
+            pollIntervalMs: r.ladder.rung === 3 ? settings.longPollSeconds * 1_000 : null,
+            pendingWake: r.pendingWake,
+          }
+        }),
+        health: {
+          cliOk: cli.ok,
+          cliReason: cli.ok ? null : cli.reason,
+          stopHookArmed,
+          wakeBroken: wakeHealth.wakeBroken,
+          pollMode: settings.wakeMode === 'poll',
+          updateHint: cli.ok && cli.version ? updateHint(modVersion, cli.version, cli.features) : null,
+          settingsHint: settingsHint(settings),
+        },
+        toggles,
+        mainTurnActive: turnRunning,
+        now: now(),
+      }
+    }
+
+    /** Render-only: composes from held state and spawns nothing (AC-13). Writes the band atom (drawn above the
+     * prompt by band.tsx) and clears `$.ui.status`, except on VS Code, where the plain projection goes there (AC-7). */
     function redraw(): void {
-      const views = [...runs.values()].map((r) => ({ runId: r.entry.runId, latest: r.latest, ladder: r.ladder }))
-      const hints = [cli.ok && cli.version ? updateHint(modVersion, cli.version, cli.features) : null, settings.wakeMode === 'poll' ? 'wake: poll' : null, settingsHint(settings)]
-      const hint = hints.filter((h) => h !== null).join(' | ') || null
-      $.ui.status(cli.ok ? statusLine(views, stopHookArmed, hint) : `DevOrch: offline (${cli.reason})`)
+      const input = composeInput()
+      const composed = composeStatus(input)
+      const row = bandRow(composed)
+      void update($, bandAtom, () => row).catch(() => {})
+      $.ui.status(statusLineText(composed, vscode))
+      syncTimer(timerWanted(input))
+    }
+
+    /** Starts the 1 s clock while the timer is wanted and cancels it as soon as it is not (AC-17). */
+    function syncTimer(wanted: boolean): void {
+      if (wanted && tick === null) tick = $.clock.every(1_000, () => redraw())
+      else if (!wanted && tick !== null) {
+        tick.cancel()
+        tick = null
+      }
     }
 
     function checkHandBack(run: Run): void {
@@ -288,7 +371,7 @@ export const register: Register = (on, options) => {
         run.pendingWake = false
         run.expiry?.cancel()
         wakeHealth = { ...wakeHealth, wakeBroken: true }
-        $.ui.toast('DevOrch: could not wake the session; the step skill keeps its own wakeup')
+        $.ui.toast('Could not wake the session; the step skill keeps its own wakeup')
         log(runId, 'wake-rejected')
         redraw()
         for (const r of runs.values()) checkHandBack(r)
@@ -318,6 +401,7 @@ export const register: Register = (on, options) => {
     async function onLine(run: Run, line: string): Promise<void> {
       const envelope = parseEnvelope(line)
       if (!envelope || run.stopped) return
+      run.lastEventAt = now()
       const d = dedupe(run.lastToken, envelope)
       if (!d.dispatch) return
       if (d.lastToken !== run.lastToken) {
@@ -328,8 +412,10 @@ export const register: Register = (on, options) => {
       signalFirst(run)
 
       let terminal: 'none' | 'seen' | 'wake' = 'none'
-      if (positionOf(envelope)) {
+      const p = positionOf(envelope)
+      if (p) {
         run.latest = envelope
+        run.step = nextStepClock(run.step, p, now())
         // X1: the same-token memory survives only an unchanged token; a pending claim anchor adopts the own lease.
         run.claim = afterPositionLine(run.claim, envelope)
         if (run.pendingWake && clearsPendingWake(envelope)) {
@@ -344,7 +430,7 @@ export const register: Register = (on, options) => {
       redraw()
       await dispatcher.dispatch(envelope)
       if (terminal === 'seen') {
-        $.ui.toast(`DevOrch: run ${run.entry.runId.slice(0, 8)} finished`)
+        $.ui.toast(finishedToastText(await settledSlug(run), run.latest ? positionOf(run.latest) : null))
         await unwatch(run.entry.runId)
         return
       }
@@ -358,7 +444,7 @@ export const register: Register = (on, options) => {
       run.ladder = ladder
       if (ladder.rung !== before) {
         log(run.entry.runId, 'rung', { rung: ladder.rung })
-        if (ladder.rung >= 3) $.ui.toast(`DevOrch: run ${run.entry.runId.slice(0, 8)} ${ladder.reason}`)
+        if (ladder.rung >= 3) $.ui.toast(runToastText(run.slug, ladder.reason))
       }
       redraw()
       checkHandBack(run)
@@ -395,7 +481,7 @@ export const register: Register = (on, options) => {
         log(run.entry.runId, 'exit', { exitCode: code, rung: run.ladder.rung })
         signalFirst(run)
         if (code === 0) {
-          $.ui.toast(`DevOrch: run ${run.entry.runId.slice(0, 8)} finished`)
+          $.ui.toast(finishedToastText(await settledSlug(run), run.latest ? positionOf(run.latest) : null))
           await unwatch(run.entry.runId)
           return
         }
@@ -422,7 +508,9 @@ export const register: Register = (on, options) => {
         let stdout = ''
         try {
           const argv = waitArgv(exe, run.entry.runId, run.entry.baseUrl, run.lastToken, settings.longPollSeconds)
+          const started = now()
           const r = await $.process.run(argv, { timeoutMs: pollTimeoutMs(settings.longPollSeconds) })
+          run.lastRttMs = now() - started
           exitCode = r.exitCode
           stdout = r.stdout
         } catch {
@@ -462,6 +550,8 @@ export const register: Register = (on, options) => {
       if (run.stopped) return
       await handshake()
       if (!cli.ok) return offline(run)
+      // The watch started offline, so its slug lookup never ran: run it once now.
+      if (run.slug.kind === 'pending' && !slugAsked.has(run)) void lookUpSlug(run)
       setLadder(run, { rung: 1, restarts: 0, reason: 'watching' })
       void superviseWatch(run)
     }
@@ -532,6 +622,8 @@ export const register: Register = (on, options) => {
       const existing = runs.get(runId)
       if (existing) {
         if (existing.ladder.rung === 4) void retryOffline(existing)
+        // A failed slug lookup is retried once per explicit re-watch, never per tick or per envelope (AC-13).
+        else if (existing.slug.kind === 'failed') void lookUpSlug(existing)
         return existing
       }
       const run: Run = {
@@ -539,15 +631,62 @@ export const register: Register = (on, options) => {
         ladder: { rung: 1, restarts: 0, reason: 'watching' },
         latest: null, lastToken, pendingWake: false, claim: NO_CLAIM, expiry: null, retry: null, child: null, stopped: false,
         reportedHealthy: false, handedBack: false, firstSignal: [], sawFirst: false, retryWatch: false,
+        slug: { kind: 'pending' }, slugLookup: null, step: null, lastEventAt: null, lastRttMs: null,
       }
       runs.set(runId, run)
       await persist()
       log(runId, 'watch')
       redraw()
       if (!cli.ok) await handshake()
-      if (cli.ok) void superviseWatch(run)
-      else offline(run)
+      if (cli.ok) {
+        void lookUpSlug(run)
+        void superviseWatch(run)
+      } else offline(run)
       return run
+    }
+
+    /**
+     * The one `devorch run context <runId>` per watched run (TQ-2, AC-1, AC-13, AC-16). Only `intent.slug` survives
+     * `projectSlug`; stdout (which carries blocker and question text) is neither stored nor logged. An older CLI
+     * without the `run-context` feature, a failure or a timeout leaves the slug out of the status, never an id.
+     */
+    function lookUpSlug(run: Run): Promise<void> {
+      const lookup = lookUpSlugOnce(run)
+      run.slugLookup = lookup
+      return lookup
+    }
+
+    /**
+     * The slug a "finished" toast names: waits for the run's lookup (bounded by CONTEXT_TIMEOUT_MS), because a run
+     * that is already terminal when watched ends before `run context` answers.
+     */
+    async function settledSlug(run: Run): Promise<SlugState> {
+      await run.slugLookup?.catch(() => undefined)
+      return run.slug
+    }
+
+    async function lookUpSlugOnce(run: Run): Promise<void> {
+      slugAsked.add(run)
+      const exe = cli.exe
+      if (!exe || !cli.ok || !canLookUpSlug(cli.features)) {
+        run.slug = { kind: 'failed' }
+        redraw()
+        return
+      }
+      run.slug = { kind: 'pending' }
+      let slug: SlugState = { kind: 'failed' }
+      try {
+        const started = now()
+        const r = await $.process.run(contextArgv(exe, run.entry.runId, run.entry.baseUrl), { timeoutMs: CONTEXT_TIMEOUT_MS })
+        run.lastRttMs = now() - started
+        slug = r.exitCode === 0 ? projectSlug(r.stdout) : { kind: 'failed' }
+      } catch {
+        slug = { kind: 'failed' } // could not start or timed out
+      }
+      run.slug = slug
+      if (run.stopped) return
+      log(run.entry.runId, slug.kind === 'ok' ? 'slug' : 'slug-failed')
+      redraw()
     }
 
     async function stop(run: Run): Promise<void> {
@@ -613,7 +752,9 @@ export const register: Register = (on, options) => {
       }
       let stdout: string | null = null
       try {
+        const started = now()
         const r = await $.process.run(versionArgv(resolved.exe), { timeoutMs: 15_000 })
+        handshakeRttMs = now() - started
         stdout = r.exitCode === 0 ? r.stdout : null
       } catch {
         stdout = null
@@ -663,6 +804,7 @@ export const register: Register = (on, options) => {
     async function shutdown(): Promise<void> {
       settingsPoll?.cancel()
       settingsPending?.cancel()
+      syncTimer(false)
       for (const run of [...runs.values()]) await stop(run)
       await flushLog()
     }
@@ -670,6 +812,7 @@ export const register: Register = (on, options) => {
     function claim(run: Run, action: 'claimed' | 'handback', instructionId: string): void {
       run.claim = action === 'claimed' ? afterClaimed(run.claim, instructionId, run.latest) : afterHandback(run.claim, instructionId)
       log(run.entry.runId, action, { token: run.claim.submittedForToken })
+      redraw()
     }
 
     function mainTurnStarted(): void {
@@ -683,7 +826,19 @@ export const register: Register = (on, options) => {
       }
     }
 
-    ops = { watch, unwatch, firstSignal, evaluateAll, answer, claim, mainTurnStarted, shutdown }
+    async function setToggle(toggle: ToggleName, value: boolean | null): Promise<string> {
+      toggles = applyToggle(toggles, toggle, value)
+      redraw()
+      try {
+        await $.store.set(STATUS_VIEW_KEY, { ...toggles })
+        return togglesText(toggles)
+      } catch (error) {
+        // Kept for this session; the next session starts from the stored (older) value.
+        return `${togglesText(toggles)} (not saved: ${error instanceof Error ? error.message : 'store write failed'})`
+      }
+    }
+
+    ops = { watch, unwatch, firstSignal, evaluateAll, answer, claim, mainTurnStarted, setToggle, redraw, shutdown }
 
     let settingsPoll: Timer | null = null
 
@@ -696,6 +851,11 @@ export const register: Register = (on, options) => {
         modVersion = manifest ? ((JSON.parse(manifest) as { version?: string }).version ?? modVersion) : modVersion
       } catch {
         // no data folder: the log stays in memory
+      }
+      try {
+        toggles = restoreToggles(await $.store.get(STATUS_VIEW_KEY))
+      } catch {
+        toggles = DEFAULT_TOGGLES // an unreadable store: both off (AC-8, AC-9 defaults)
       }
       try {
         await $.tool.register({
@@ -724,14 +884,18 @@ export const register: Register = (on, options) => {
         await $.command.register({ name: 'devorch-watch', description: 'Watch a DevOrch run (no argument: list watched runs).', argumentHint: '[runId] [baseUrl]', immediate: true })
         await $.command.register({ name: 'devorch-unwatch', description: 'Stop watching a DevOrch run.', argumentHint: '<runId|all>', immediate: true })
         await $.command.register({ name: 'devorch-answer', description: 'Answer an open DevOrch blocker.', argumentHint: '<slug> <ref> <answer...>', immediate: true })
+        await $.command.register({ name: 'devorch-status', description: 'Show or set the DevOrch status view: the step timer and the debug strip.', argumentHint: '[timer|debug] [on|off]', immediate: true })
       } catch {
-        $.ui.toast('DevOrch: could not register the companion tool and commands')
+        $.ui.toast('Could not register the companion tool and commands')
       }
       stopHookArmed = await $.fs.exists(`${cwd}/${STOP_HOOK_MARKER}`).catch(() => false)
+      // The roster may already list VS Code (an IDE session); a later attach is caught by the session.attach hook.
+      const surfaces: readonly string[] = await $.session.surfaces().catch(() => [])
+      vscode = isVsCodeSurface(e.surface, surfaces)
       await handshake()
       // The CLI resolves every setting (files, plugin options, env); the mod only reads the view (DEV-112 K12).
       await refreshSettings()
-      for (const w of settings.warnings) $.ui.toast(`DevOrch: ${w}`)
+      for (const w of settings.warnings) $.ui.toast(w)
       settingsPoll = $.clock.every(SETTINGS_POLL_MS, () => void checkSettingsFiles())
       const held = await $.state.get({ plugin: 'devorch', key: 'watched' }).catch(() => ({ value: undefined }))
       // No --since on restore: the session lost `latest` with the reload, so it needs the current position now,
@@ -740,6 +904,16 @@ export const register: Register = (on, options) => {
       redraw()
     })()
     return started
+  })
+
+  // A VS Code client attaching later: from now on the plain text goes to the status line (no band draws there).
+  on('session.attach', async (_$, e, next) => {
+    const result = await next(e)
+    if (!vscode && isVsCodeSurface(e.surface, [])) {
+      vscode = true
+      ops?.redraw()
+    }
+    return result
   })
 
   on('session.end', async ($, e, next) => {
@@ -754,6 +928,7 @@ export const register: Register = (on, options) => {
       turnRunning = true
       // The woken step skill (or the person's own prompt) is running: the pending wake is consumed (C3, X5).
       ops?.mainTurnStarted()
+      ops?.redraw() // the idle glyph gives way to the state glyph (AC-5)
     }
     return next(e)
   })
@@ -762,6 +937,7 @@ export const register: Register = (on, options) => {
     if (e.agentId === undefined) {
       turnRunning = false
       lastTurnEnd = now()
+      ops?.redraw() // idle again unless this session still holds a claim (AC-5)
       // Re-evaluate once the settle window has passed, from a timer: never submit inside the hook (D2, TQ-13).
       $.clock.after(SETTLE_MS, () => ops?.evaluateAll())
     }
@@ -851,6 +1027,14 @@ export const register: Register = (on, options) => {
     const ids = parsed.all ? [...runs.keys()] : [parsed.runId]
     for (const id of ids) await ops?.unwatch(id)
     return { text: `Stopped watching ${ids.length} run(s)` }
+  })
+
+  on('command.run', { command: 'devorch-status' }, async ($, e) => {
+    const parsed = parseStatusArgs(e.args)
+    if ('error' in parsed) return { text: parsed.error }
+    if (!ops) return { text: 'DevOrch companion not started' }
+    if (parsed.show) return { text: `${togglesText(toggles)}. /devorch-status timer|debug [on|off]` }
+    return { text: await ops.setToggle(parsed.toggle, parsed.value) }
   })
 
   on('command.run', { command: 'devorch-answer' }, async ($, e) => {

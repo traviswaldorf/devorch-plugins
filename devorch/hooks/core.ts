@@ -35,6 +35,13 @@ export interface RunPositionData {
   openBlockers: { ref: string; kind: string }[]
   reasonCode: string | null
   leaseHeld: boolean
+  /** The node the position points at (RunPositionEnvelopeFactory); null when there is none (DONE, terminal). Optional
+   * because an older server may not send it. */
+  node?: { stage: string; stepKey: string; nodeId: string } | null
+  /** The step's current pass (1-based) and its budget, when known. */
+  pass?: number | null
+  passBudget?: number | null
+  retryAfterSeconds?: number | null
 }
 
 export const RUN_POSITION = 'run.position'
@@ -307,23 +314,6 @@ function sessionHold(i: WakeInputs): WakeDecision | null {
 export function clearsPendingWake(envelope: PlatformEventEnvelope): boolean {
   const p = positionOf(envelope)
   return p !== null && (p.leaseHeld || p.control !== 'CONTINUE')
-}
-
-// ---- the status band (no blocker or question text, ever) ------------------------------------------------------
-
-/** How the status band names each rung of the source ladder. */
-const RUNG_LABELS: Record<Rung, string> = { 1: 'live', 2: 'reconnecting', 3: 'polling', 4: 'offline' }
-
-export function bandText(runId: string | null, latest: PlatformEventEnvelope | null, ladder: LadderState, stopHookArmed: boolean): string {
-  if (stopHookArmed) return 'DevOrch: Stop-hook host armed'
-  if (!runId) return 'DevOrch: not watching a run (/devorch-watch <runId>)'
-  const short = runId.slice(0, 8)
-  const rung = RUNG_LABELS[ladder.rung]
-  const p = latest ? positionOf(latest) : null
-  if (!p) return `DevOrch ${short}: waiting for position (${rung})`
-  const blockers = p.openBlockers.length > 0 ? ` | blockers: ${p.openBlockers.map((b) => `${b.ref} [${b.kind}]`).join(', ')}` : ''
-  const why = p.reasonCode ? ` (${p.reasonCode})` : ''
-  return `DevOrch ${short}: ${p.control}${why}${blockers} | ${rung}`
 }
 
 // ---- /devorch-answer (the answer text never goes in argv) -----------------------------------------------------

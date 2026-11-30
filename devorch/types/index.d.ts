@@ -73,11 +73,21 @@ export type Devorch = {
 
 export type DevorchWatchEntry = { runId: string; baseUrl: string; lastToken?: string; addedAt: number }
 
+/** One run of the companion's status band (`hooks/band-model.ts` `BandRun`): a tone token, or null for a separator. */
+export type DevorchBandRun = { text: string; tone: 'info' | 'warn' | 'bad' | 'good' | 'muted' | 'neutral' | null }
+
+/** The companion's status band row (`hooks/band-model.ts` `BandRow`): names, labels and counts only, never ids. */
+export type DevorchBandRow = { left: DevorchBandRun[]; right: DevorchBandRun[]; debug: DevorchBandRun[] | null }
+
 declare module 'claude-code' {
   interface EngineInterface {
     devorch: Devorch
   }
   interface PluginState {
-    'devorch': { watched: { runs: DevorchWatchEntry[] } }
+    'devorch': {
+      watched: { runs: DevorchWatchEntry[] }
+      /** The status band row `redraw` writes and `hooks/band.tsx` draws above the prompt; null draws nothing. */
+      band: DevorchBandRow | null
+    }
   }
 }

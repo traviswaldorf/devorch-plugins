@@ -10,9 +10,10 @@
  */
 
 import {
-  EXIT, MAX_RESTARTS, SETTLE_MS, afterChildExit, answerArgv, bandText, compareVersions, isOwnLease, npmUpgrade, positionOf,
-  type LadderState, type PlatformEventEnvelope, type Rung,
+  EXIT, MAX_RESTARTS, SETTLE_MS, afterChildExit, answerArgv, compareVersions, isOwnLease, npmUpgrade, positionOf,
+  type LadderState, type PlatformEventEnvelope, type Rung, type RunPositionData,
 } from './core.ts'
+import type { SlugState, ViewToggles } from './status-compose.ts'
 
 // ---- the CLI's argv language (R12: the one knowledge coupling between mod and CLI) --------------------------
 
@@ -24,6 +25,7 @@ import {
 export const CLI_OPTIONS = {
   'run watch': ['--since', '--base-url'],
   'run wait': ['--since', '--seconds', '--base-url'],
+  'run context': ['--base-url'],
   'blocker answer': ['--stdin', '--json', '--base-url'],
   version: ['--json'],
   'config get': ['--json', '--settings-from', '--plugin-option'],
@@ -169,8 +171,8 @@ export interface WakeHealth {
  */
 export function afterWakeExpired(h: WakeHealth): WakeHealth & { reevaluate: boolean; toast: string } {
   const misses = h.misses + 1
-  if (misses >= 2) return { misses, wakeBroken: true, reevaluate: false, toast: 'DevOrch: wake not claimed twice; the skill keeps its own wakeup' }
-  return { misses, wakeBroken: h.wakeBroken, reevaluate: true, toast: 'DevOrch: wake not claimed; re-checking the run' }
+  if (misses >= 2) return { misses, wakeBroken: true, reevaluate: false, toast: 'Wake not claimed twice; the skill keeps its own wakeup' }
+  return { misses, wakeBroken: h.wakeBroken, reevaluate: true, toast: 'Wake not claimed; re-checking the run' }
 }
 
 /** A claim (the lease turned held, the run moved on, or the woken main-loop turn started) resets the miss count and
@@ -642,31 +644,12 @@ function clampInt(n: number, min: number, max: number, fallback: number): number
   return Math.min(max, Math.max(min, Math.round(n)))
 }
 
-// ---- the status line (D7) -------------------------------------------------------------------------------------
+// ---- the per-run view (D7) -------------------------------------------------------------------------------------
 
 export interface RunView {
   runId: string
   latest: PlatformEventEnvelope | null
   ladder: LadderState
-}
-
-const RUNG_LABELS: Record<Rung, string> = { 1: 'live', 2: 'reconnecting', 3: 'polling', 4: 'offline' }
-
-/**
- * One status line for the session: no runs and one run use core's `bandText`; N runs collapse to counts
- * (`DevOrch: N watched | <worst rung> | blockers: <n>`). Enums, refs and counts only, never blocker text (CC-4).
- */
-export function statusLine(runs: readonly RunView[], stopHookArmed: boolean, hint: string | null = null): string {
-  const suffix = hint ? ` | ${hint}` : ''
-  if (runs.length === 0) return bandText(null, null, { rung: 1, restarts: 0, reason: '' }, stopHookArmed) + suffix
-  if (runs.length === 1) {
-    const r = runs[0] as RunView
-    return bandText(r.runId, r.latest, r.ladder, stopHookArmed) + suffix
-  }
-  if (stopHookArmed) return 'DevOrch: Stop-hook host armed' + suffix
-  const worst = Math.max(...runs.map((r) => r.ladder.rung)) as Rung
-  const blockers = runs.reduce((n, r) => n + (r.latest ? (positionOf(r.latest)?.openBlockers.length ?? 0) : 0), 0)
-  return `DevOrch: ${runs.length} watched | ${RUNG_LABELS[worst]} | blockers: ${blockers}${suffix}`
 }
 
 /** The per-run row of the tool's `status` (enums, ids and refs only), with the session's claim (C1). */
@@ -743,4 +726,124 @@ export function parseUnwatchArgs(args: string): { all: true } | { all: false; ru
   if (word === 'all') return { all: true }
   if (isRunId(word)) return { all: false, runId: word.toLowerCase() }
   return { error: 'usage: /devorch-unwatch <runId|all>' }
+}
+
+// ---- the status surface's adapter data (DEV-165 phase 2) --------------------------------------------------------
+
+/** The CLI feature that offers `devorch run context` (WatchCommands.Features). Without it the slug is omitted. */
+export const RUN_CONTEXT_FEATURE = 'run-context'
+
+/** How long the mod lets the one `run context` lookup per watched run take. */
+export const CONTEXT_TIMEOUT_MS = 10_000
+
+/** The longest slug the mod keeps (a longer value is not a slug, so the lookup counts as failed). */
+export const SLUG_MAX = 120
+
+/**
+ * `devorch run context <runId> --base-url <url>`: the one slug lookup per watched run (TQ-2). No `--json`: the command
+ * takes only the run id (plus the shared --base-url) and always prints one JSON line (WatchCommands.cs).
+ */
+export function contextArgv(exe: string, runId: string, baseUrl: string): string[] {
+  assertRunId(runId)
+  if (!isBaseUrl(baseUrl)) throw new Error('invalid base URL')
+  return [exe, 'run', 'context', runId, '--base-url', baseUrl]
+}
+
+/** Whether this CLI build can answer the slug lookup. */
+export function canLookUpSlug(features: readonly string[]): boolean {
+  return features.includes(RUN_CONTEXT_FEATURE)
+}
+
+/**
+ * The anti-corruption projection of the context bundle (AC-16, CC-4): keeps only `intent.slug` when it is a non-empty
+ * string of at most SLUG_MAX characters with no whitespace, else `failed`. The bundle carries blocker and question
+ * text, so nothing else is read, returned or logged; the caller drops `stdout` after this call.
+ */
+export function projectSlug(stdout: string | null): SlugState {
+  if (typeof stdout !== 'string') return { kind: 'failed' }
+  let bundle: unknown
+  try {
+    bundle = JSON.parse(stdout.trim())
+  } catch {
+    return { kind: 'failed' }
+  }
+  const intent = bundle && typeof bundle === 'object' ? (bundle as { intent?: unknown }).intent : undefined
+  const slug = intent && typeof intent === 'object' ? (intent as { slug?: unknown }).slug : undefined
+  if (typeof slug !== 'string') return { kind: 'failed' }
+  const trimmed = slug.trim()
+  if (trimmed.length === 0 || trimmed.length > SLUG_MAX || /\s/.test(trimmed)) return { kind: 'failed' }
+  return { kind: 'ok', slug: trimmed }
+}
+
+/**
+ * How a toast names a watched run (no product prefix: the host already labels a toast with the plugin): its work item slug once the lookup found one, else a plain `the run`. Never an id
+ * or an id fragment (AC-1, AC-15 for toasts).
+ */
+export function runToastText(slug: SlugState, what: string): string {
+  return `${slug.kind === 'ok' ? slug.slug : 'The run'} ${what}`
+}
+
+/** The `$.store` key that holds the per-user view toggles (AC-8, AC-9). */
+export const STATUS_VIEW_KEY = 'statusView'
+
+export const DEFAULT_TOGGLES: ViewToggles = { timer: false, debug: false }
+
+/** Toggles from a stored value: only real booleans count; anything else falls back to off. */
+export function restoreToggles(value: unknown): ViewToggles {
+  const v = value && typeof value === 'object' ? (value as Record<string, unknown>) : {}
+  return { timer: v.timer === true, debug: v.debug === true }
+}
+
+export type ToggleName = keyof ViewToggles
+
+/** `/devorch-status [timer|debug] [on|off]`: no words shows the toggles; a name alone flips it. */
+export function parseStatusArgs(args: string): { show: true } | { show: false; toggle: ToggleName; value: boolean | null } | { error: string } {
+  const words = args.trim().toLowerCase().split(/\s+/).filter((w) => w.length > 0)
+  const usage = { error: 'usage: /devorch-status [timer|debug] [on|off]' }
+  if (words.length === 0) return { show: true }
+  const [toggle, value] = words
+  if (words.length > 2 || (toggle !== 'timer' && toggle !== 'debug')) return usage
+  if (value === undefined) return { show: false, toggle, value: null }
+  if (value === 'on') return { show: false, toggle, value: true }
+  if (value === 'off') return { show: false, toggle, value: false }
+  return usage
+}
+
+/** Sets a toggle (`value` null flips it). */
+export function applyToggle(t: ViewToggles, toggle: ToggleName, value: boolean | null): ViewToggles {
+  return { ...t, [toggle]: value === null ? !t[toggle] : value }
+}
+
+/** The `/devorch-status` reply: `timer off · debug on`. */
+export function togglesText(t: ViewToggles): string {
+  return `timer ${t.timer ? 'on' : 'off'} · debug ${t.debug ? 'on' : 'off'}`
+}
+
+/** When the mod first saw a step: keyed on the position's (nodeId, pass), so a new pass restarts the timer. */
+export interface StepClock {
+  key: string
+  at: number
+}
+
+/** The (nodeId, pass) key of a position, or null when it names no node (DONE, terminal, an older server). */
+export function stepKeyOf(p: RunPositionData | null): string | null {
+  const nodeId = p?.node?.nodeId
+  if (typeof nodeId !== 'string' || nodeId.length === 0) return null
+  return `${nodeId}#${typeof p?.pass === 'number' ? p.pass : 1}`
+}
+
+/** Keeps the clock while the step is unchanged, restarts it at `now` on a new step, clears it when there is none. */
+export function nextStepClock(prev: StepClock | null, p: RunPositionData | null, now: number): StepClock | null {
+  const key = stepKeyOf(p)
+  if (key === null) return null
+  return prev && prev.key === key ? prev : { key, at: now }
+}
+
+/**
+ * This session works the run's current instruction: its step skill claimed it and has not handed it back (the claim
+ * the mod already keeps for wakes, C1). Compared here so no instruction id reaches the composer (AC-15).
+ */
+export function claimsCurrent(claim: ClaimState, p: RunPositionData | null): boolean {
+  if (claim.claimedInstructionId === null || !p || typeof p.instructionId !== 'string') return false
+  return p.instructionId.toLowerCase() === claim.claimedInstructionId
 }
