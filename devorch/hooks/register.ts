@@ -910,7 +910,8 @@ export const register: Register = (on, options) => {
         {
           env: (await $.env.get('DEVORCH_EXE')) ?? undefined,
           userConfig: options?.devorchExe,
-          home: (await $.env.get(windows ? 'USERPROFILE' : 'HOME')) ?? undefined,
+          // Literal names only: the host lists the variables a module reads, so it refuses a computed name.
+          home: (windows ? await $.env.get('USERPROFILE') : await $.env.get('HOME')) ?? undefined,
           installDir: (await $.env.get('DEVORCH_INSTALL_DIR')) ?? undefined,
           path: (await $.env.get('PATH')) ?? undefined,
           pathext: (await $.env.get('PATHEXT')) ?? undefined,
