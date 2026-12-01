@@ -1,6 +1,6 @@
 # devorch-plugins
 
-The public Claude Code plugin marketplace for [Dev Orchestrator](https://app.devorchestrator.com).
+The public Claude Code plugin marketplace for [Dev Orchestrator](https://www.devorchestrator.com).
 
 It holds the `devorch` plugin: the DevOrch MCP tools, the `devorch:step` and `devorch:sdlc-drive` skills, the
 `devorch:step-worker` agent, and the companion mod that wakes a session when its run can move.
