@@ -23,7 +23,7 @@ import type { SlugState, ViewToggles } from './status-compose.ts'
  * removed option fails a test on either side instead of turning every spawn into a usage error.
  */
 export const CLI_OPTIONS = {
-  'run watch': ['--since', '--base-url'],
+  'run watch': ['--since', '--base-url', '--capture', '--surface'],
   'run wait': ['--since', '--seconds', '--base-url'],
   'run context': ['--base-url'],
   // DEV-168: the work-item watch child, its one-shot sibling (rung 3) and the non-parking GUID probe (TQ-1).
@@ -49,10 +49,46 @@ export type CliCommand = keyof typeof CLI_OPTIONS
 /** Rung-3 long-poll length in seconds by default: the server's park limit (the CLI accepts 0-25). */
 export const WAIT_SECONDS = 25
 
-/** `devorch run watch <runId> --base-url <url> [--since <token>]`: the long-lived child (rungs 1-2, D15). */
-export function watchArgv(exe: string, runId: string, baseUrl: string, since: string | null): string[] {
+/**
+ * `devorch run watch <runId> --base-url <url> [--since <token>] [--capture <transcript>]`: the long-lived child (rungs
+ * 1-2, D15). `capture` comes from `captureArg` only, so it is null unless the CLI advertises the capture feature and the
+ * session's transcript path is known (DEV-172, AC-21): an older CLI never sees an option it would reject. With capture
+ * the child also reports itself as `--surface mod` (review I-14), so a flag rule `surface is mod` reaches the mod's
+ * capture; `--surface` shipped in the same CLI release as `--capture`, so the same feature gate covers it.
+ */
+export function watchArgv(exe: string, runId: string, baseUrl: string, since: string | null, capture: string | null = null): string[] {
   assertRunId(runId)
-  return [exe, 'run', 'watch', runId, '--base-url', baseUrl, ...(since ? ['--since', since] : [])]
+  return [exe, 'run', 'watch', runId, '--base-url', baseUrl, ...(since ? ['--since', since] : []),
+    ...(capture ? ['--capture', capture, '--surface', 'mod'] : [])]
+}
+
+// ---- agent telemetry capture (DEV-172 phase 4) ----------------------------------------------------------------------
+
+/** The `version --json` feature that says `run watch` accepts `--capture <transcript>`. */
+export const CAPTURE_FEATURE = 'agent-telemetry-capture'
+
+/**
+ * The transcript path a `classic.SessionStart` event carries (`transcript_path`, every source: startup, resume, clear,
+ * compact), or null when it is missing or not an absolute `.jsonl` path. The mod only records the path; reading the
+ * transcript is the CLI's job (no transcript parsing here).
+ */
+export function transcriptPathOf(event: unknown): string | null {
+  if (typeof event !== 'object' || event === null) return null
+  const path = (event as { transcript_path?: unknown }).transcript_path
+  if (typeof path !== 'string' || path.length === 0 || path.length > 1024) return null
+  if (/[\r\n\0]/.test(path) || path.startsWith('-')) return null
+  const absolute = path.startsWith('/') || /^[A-Za-z]:[\\/]/.test(path) || path.startsWith('\\\\')
+  return absolute && path.toLowerCase().endsWith('.jsonl') ? path : null
+}
+
+/** The `--capture` value for a watch child: the transcript path when the CLI supports capture, else null (AC-21). */
+export function captureArg(features: readonly string[], transcriptPath: string | null): string | null {
+  return transcriptPath !== null && features.includes(CAPTURE_FEATURE) ? transcriptPath : null
+}
+
+/** Whether a new transcript path changes what a watch child is started with (then the children are restarted). */
+export function captureChanged(features: readonly string[], before: string | null, after: string | null): boolean {
+  return captureArg(features, before) !== captureArg(features, after)
 }
 
 /** `devorch run wait <runId> --seconds <n> --base-url <url> [--since <token>]`: one rung-3 long-poll (D5). `seconds`

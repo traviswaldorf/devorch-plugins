@@ -13,6 +13,7 @@ import {
   parseConfigView, parseUnwatchArgs, parseWatchArgs, pollTimeoutMs, resolveExe, respawnDelayMs, restoreWatched, runStatus,
   SETTINGS_DEBOUNCE_MS, SETTINGS_POLL_MS, settingsHint, settingsSignature, terminalAction, tokenOf, UNRESOLVED,
   updateHint, versionArgv, waitArgv, wakePolicy, watchArgv, type ClaimState, type Settings, type WakeHealth,
+  captureArg, captureChanged, transcriptPathOf,
   type WatchEntry,
   CONTEXT_TIMEOUT_MS, DEFAULT_TOGGLES, STATUS_VIEW_KEY, applyToggle, canLookUpSlug, claimsCurrent, contextArgv,
   nextStepClock, parseStatusArgs, projectSlug, restoreToggles, runToastText, togglesText, type StepClock, type ToggleName,
@@ -92,6 +93,8 @@ type Run = {
   slugLookup: Promise<void> | null
   /** When this session first saw the run's current (nodeId, pass), for the step timer (AC-8). */
   step: StepClock | null
+  /** The watch child is being restarted on purpose (a new transcript path, DEV-172): its exit is not a death. */
+  respawn: boolean
   /** When the last envelope line for this run arrived (debug strip). */
   lastEventAt: number | null
   /** The duration of the last CLI call the mod made for this run (`run wait` or `run context`), ms (debug strip). */
@@ -128,6 +131,8 @@ type Ops = {
   /** A main-loop turn started or ended: the idle glyph follows it (AC-5). */
   redraw: () => void
   shutdown: () => Promise<void>
+  /** Restart every running watch child so it picks up the new transcript path (DEV-172). */
+  respawnWatches: () => void
 }
 
 export const register: Register = (on, options) => {
@@ -137,6 +142,8 @@ export const register: Register = (on, options) => {
   let ops: Ops | null = null
   let cli: Cli = { ok: false, reason: 'not started', exe: null, version: null, features: [] }
   let stopHookArmed = false
+  /** This session's transcript (`classic.SessionStart` transcript_path), for `run watch --capture` (DEV-172). */
+  let transcriptPath: string | null = null
   let wakeHealth: WakeHealth = { misses: 0, wakeBroken: false }
   let turnRunning = false
   let lastTurnEnd: number | null = null
@@ -538,8 +545,9 @@ export const register: Register = (on, options) => {
         const heal = $.clock.after(HEAL_MS, () => setLadder(run, afterHealthyChild(run.ladder)))
         let code: number | null = null
         try {
+          // Agent telemetry capture (DEV-172) rides run watches only: a work-item watch has no session transcript of its own.
           const argv = run.entry.kind === 'run'
-            ? watchArgv(exe, run.entry.runId, run.entry.baseUrl, run.lastToken)
+            ? watchArgv(exe, run.entry.runId, run.entry.baseUrl, run.lastToken, captureArg(cli.features, transcriptPath))
             : workItemWatchArgv(exe, run.entry.key, run.entry.baseUrl, run.lastToken, settings.watchTransport)
           const child = $.process.spawn({ argv })
           run.child = child
@@ -562,6 +570,12 @@ export const register: Register = (on, options) => {
           run.child = null
         }
         if (run.stopped) return
+        if (run.respawn) {
+          // Restarted on purpose for a new transcript path: not a death, so no rung change and no restart spent.
+          run.respawn = false
+          log(run.key, 'respawn', { rung: run.ladder.rung })
+          continue
+        }
         log(run.key, 'exit', { exitCode: code, rung: run.ladder.rung })
         signalFirst(run)
         const before = run.ladder
@@ -744,7 +758,7 @@ export const register: Register = (on, options) => {
         ladder: { rung: 1, restarts: 0, reason: 'watching' },
         latest: null, lastToken, pendingWake: false, claim: NO_CLAIM, expiry: null, retry: null, child: null, stopped: false,
         reportedHealthy: false, handedBack: false, firstSignal: [], sawFirst: false, retryWatch: false,
-        slug: { kind: 'pending' }, slugLookup: null, step: null, lastEventAt: null, lastRttMs: null,
+        slug: { kind: 'pending' }, slugLookup: null, step: null, lastEventAt: null, lastRttMs: null, respawn: false,
       }
       runs.set(runId, run)
       await persist()
@@ -788,7 +802,7 @@ export const register: Register = (on, options) => {
         ladder: { rung: 1, restarts: 0, reason: 'watching' },
         latest: null, lastToken, pendingWake: false, claim: NO_CLAIM, expiry: null, retry: null, child: null, stopped: false,
         reportedHealthy: false, handedBack: false, firstSignal: [], sawFirst: false, retryWatch: false,
-        slug: { kind: 'ok', slug: shown }, slugLookup: null, step: null, lastEventAt: null, lastRttMs: null,
+        slug: { kind: 'ok', slug: shown }, slugLookup: null, step: null, lastEventAt: null, lastRttMs: null, respawn: false,
       }
       runs.set(run.key, run)
       await persist()
@@ -1047,7 +1061,19 @@ export const register: Register = (on, options) => {
       }
     }
 
-    ops = { watch, watchWorkItem, probe, ensureCli, unwatch, firstSignal, evaluateAll, answer, claim, mainTurnStarted, setToggle, redraw, shutdown }
+    /** A new transcript path (a /clear, a resume): restart the run watch children on rungs 1-2 so `--capture` follows
+     * it. Work-item watches carry no capture and are left alone. The respawn flag makes their exit a planned restart,
+     * not a death (no rung change, no restart spent). */
+    function respawnWatches(): void {
+      for (const run of runs.values()) {
+        if (run.stopped || !run.child || run.entry.kind !== 'run') continue
+        run.respawn = true
+        log(run.key, 'respawn-requested', {})
+        void run.child.return(undefined)
+      }
+    }
+
+    ops = { watch, watchWorkItem, probe, ensureCli, unwatch, firstSignal, evaluateAll, answer, claim, mainTurnStarted, setToggle, redraw, shutdown, respawnWatches }
 
     let settingsPoll: Timer | null = null
 
@@ -1149,6 +1175,24 @@ export const register: Register = (on, options) => {
     if (!vscode && isVsCodeSurface(e.surface, [])) {
       vscode = true
       ops?.redraw()
+    }
+    return result
+  })
+
+  // DEV-172 (TQ-7): record this session's transcript path for `run watch --capture`. In-process, so no command hook and
+  // no process per event; it covers every source (startup, resume, clear, compact), and a changed path restarts the
+  // watch children when the CLI supports capture. Never blocks the session.
+  on('classic.SessionStart', async (_$, e, next) => {
+    const result = await next(e)
+    try {
+      const path = transcriptPathOf(e)
+      if (path !== null && path !== transcriptPath) {
+        const before = transcriptPath
+        transcriptPath = path
+        if (captureChanged(cli.features, before, path)) ops?.respawnWatches()
+      }
+    } catch {
+      // a malformed event changes nothing
     }
     return result
   })
