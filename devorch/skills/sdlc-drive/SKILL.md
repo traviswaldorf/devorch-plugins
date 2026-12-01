@@ -151,7 +151,7 @@ back to another binary silently.
 
 Run it with the **Bash tool's `run_in_background: true`**. Then surface the **portal URL** so the user can watch the
 run live (stages / gates / linked sessions): `/app/work-items/{workItemSlug}` on the web app that pairs with
-`<apiBase>` (hosted: `https://app.devorchestrator.com/app/work-items/{workItemSlug}`; a local backend on port 87NN
+`<apiBase>` (hosted: `https://www.devorchestrator.com/app/work-items/{workItemSlug}`; a local backend on port 87NN
 pairs with `http://localhost:88NN`). A specific run is `/app/work-items/{workItemSlug}/runs/{runNumber}`. Poll status
 with `get_run_position` or the portal; do not block this session on it.
 
