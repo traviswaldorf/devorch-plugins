@@ -1,6 +1,6 @@
 ---
 name: sdlc-drive
-argument-hint: "<integrationExternalId | issueKey | --run <runId>> [--headless | --interactive] [--integration <id>]"
+argument-hint: "<integrationExternalId | issueKey | --run <runId>> [--headless | --interactive] [--integration <id>] [--workflow <key>] [--from <stage>] [--until <stage>]"
 description: The Claude-side in-session entry + demo wedge for the Sequential Autopilot - discover an assigned issue, claim it, verify the subscription, start an SDLC run, then drive it to DONE either Interactive (default, live in-session turns) or Headless (--headless, devorch run supervise, backgrounded). TRIGGERS - sdlc drive, claim and run my issue, claim my assigned issue, drive my ticket, autopilot my issue, run my assigned issue. USE WHEN - the user wants to claim an assigned tracker issue from Claude Code and have the autopilot take it research->qa to DONE, watched live; or to launch/host a Sequential Autopilot run.
 allowed-tools: mcp__plugin_devorch_api__list_assigned_issues, mcp__plugin_devorch_api__next_assigned_issue, mcp__plugin_devorch_api__claim_issue, mcp__plugin_devorch_api__start_sdlc_for_issue, mcp__plugin_devorch_api__whoami, mcp__plugin_devorch_api__get_next_instruction, mcp__plugin_devorch_api__apply_instruction_result, mcp__plugin_devorch_api__get_run_position, mcp__devorch__companion, Bash(devorch run *), Bash(*devorch.exe run *), Bash(*/devorch run *)
 ---
@@ -84,7 +84,21 @@ be blocked once that gate lands, then proceed. (SuperAdmin/system bypass; don't 
 ### 4. START — open the run (`pipeline.control`)
 
 **`start_sdlc_for_issue({id: dispatch_external_id})`** →
-`{workItemSlug, runNumber, runExternalId, issueLink, instruction}`.
+`{workItemSlug, runNumber, runExternalId, issueLink, instruction, effective}`.
+
+- `effective` is what the opened run actually uses, read back from the persisted run:
+  `{workflowKey, workflowRevision, fromStage, untilStage, mode, gatesMode}` (camelCase, like the rest of this
+  response). **Check it before driving:**
+  - **Compare and stop.** When the user passed `--workflow`, `--from` or `--until`, compare each with
+    `effective.workflowKey`, `effective.fromStage` and `effective.untilStage`. Values are matched exactly (the API
+    folds nothing for case or `_`/`-`), so compare the strings exactly. On any mismatch, print the requested and
+    effective values side by side (for example `workflow: requested sdlc-fast, effective sdlc-default`) and **stop
+    before step 5**: don't launch or host the run. Tell the user the run uses the workspace's defaults and that
+    `start_run` on `workItemSlug` (body `{workflow_key, from_stage, until_stage}`) opens a run with the config they
+    want.
+  - Without those arguments there is nothing to compare: print the effective workflow and window in one line and go on.
+  - **Not verified.** When the response has no `effective` member (a server older than this check), print
+    `effective config not verified` once and continue. Only an explicit mismatch stops the drive.
 
 - `instruction` is the **inline informational envelope**: prompt-shaped first task with
   **`instructionId: null`** — **informational only**, it does NOT advance the program counter. Use it to
@@ -193,6 +207,8 @@ A back-edge loop or quota-burning run must be stoppable from the operator side:
 - **Treating `leased:false` as an error** — it's the race-lost VALUE; move to the next issue.
 - **Trusting the START `instruction` as binding** — its `instructionId` is null (informational only);
   the real first instruction comes from `get_next_instruction`.
+- **Driving a run whose `effective` config differs from what the user asked for** — compare first (step 4) and stop
+  on a mismatch; don't fold `sdlc_fast` into `sdlc-fast` yourself, the API doesn't either.
 - **Hard-blocking on the subscription in v1** — check + warn; the binary 402 gate comes later.
 - **Doing a step's work in this session** — Interactive routes every step through `/devorch:step`'s worker.
 - **Mixing backends** — the MCP server, the watch and `devorch run` must all point at `<apiBase>`.

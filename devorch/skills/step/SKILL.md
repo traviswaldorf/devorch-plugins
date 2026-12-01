@@ -1,6 +1,6 @@
 ---
 name: step
-argument-hint: "<runId>"
+argument-hint: "<runId> [--expect workflow=<key>,from=<stage>,until=<stage>]"
 description: Processes the next instruction of a DevOrch run by dispatching its work to a devorch:step-worker subagent, keeping the main thread as a thin orchestrator; the companion mod wakes it for the next one (push) or /loop does (poll). TRIGGERS - devorch step, next devorch step, step this run, loop devorch run. USE WHEN - driving a DevOrch SDLC run one instruction at a time with /devorch:step <runId>, woken by the companion mod or repeated with /loop /devorch:step <runId>.
 allowed-tools: mcp__plugin_devorch_api__get_next_instruction, mcp__plugin_devorch_api__apply_instruction_result, mcp__plugin_devorch_api__get_run_position, mcp__plugin_devorch_api__raise_blocker, mcp__devorch__companion, Bash(uv run scripts/worktree_manage.py *), Bash(uv run scripts/app_run.py *)
 ---
@@ -42,6 +42,16 @@ Exactly one thing wakes this session for a run. Before anything else in a firing
    | `unavailable` | Nobody: `wakeMode` is `push` but the companion is unhealthy. | Finish a worker's hand-back if this firing is one (steps 5 to 7, so no work is lost), then launch nothing: print `wake.reason`, say `/devorch:step <runId>` resumes the run once the companion is fixed (or `wakeMode` is set to `auto`/`poll`), stop any `/loop` with `ScheduleWakeup(stop: true)`, and end the turn. |
 
 "Schedule a wakeup" below always means: under `poll` only, as this table says.
+
+## Expected config: check it on the first firing
+
+When the launcher passed `--expect workflow=<key>,from=<stage>,until=<stage>` (any subset), check it once, on the
+first firing for the run, before step 1 of Launch: call `get_run_position(runId)` and compare `workflowKey`,
+`fromStage` and `untilStage` with the expected values, exactly (the API matches keys exactly, so `sdlc_fast` is not
+`sdlc-fast`). On a mismatch, print the expected and actual values side by side, stop any `/loop`
+(`ScheduleWakeup(stop: true)`) and end the turn without launching a worker. When the position has no `fromStage` /
+`untilStage` (a server older than this check), print `effective config not verified` once and go on. Without
+`--expect` this check does nothing (no extra call per firing).
 
 ## A firing has two halves
 
