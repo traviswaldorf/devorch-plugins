@@ -373,11 +373,27 @@ export function parseAnswerArgs(args: string): { slug: string; blockerRef: strin
  */
 export const PLUGIN_STEP_COMMAND = 'devorch:step'
 
+/** The step skill's flag for a run-less wake (DEV-176 DEC-2). */
+export const WORK_ITEM_FLAG = '--work-item'
+
+const GUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/
+
 /**
- * The only command the mod ever submits: the plugin's step skill with the run id it holds and nothing else
- * (CC-4, AC-906). An unknown command is rejected by the host, which the adapter reads as `healthy: false`.
+ * The only command the mod ever submits: the plugin's step skill with an id the mod validated and nothing else
+ * (CC-4, AC-906). The allow-list holds exactly two shapes (DEV-176 AC-16, DEC-2), both GUID-only:
+ *   - `devorch:step <runGuid>`: a run to step (a position change, a hand-back, or an answered question on a work item
+ *     that has a current run);
+ *   - `devorch:step --work-item <workItemGuid>`: an answered question on a work item with no current run.
+ * A string is a run id. A `{runId, workItemId}` target uses the run form whenever `runId` is set. Anything else throws.
+ * An unknown command is rejected by the host, which the adapter reads as `healthy: false`.
  */
-export function wakeCommand(runId: string): { command: string; args: string } {
-  if (!/^[0-9a-fA-F-]{36}$/.test(runId)) throw new Error('not a run id')
-  return { command: PLUGIN_STEP_COMMAND, args: runId }
+export function wakeCommand(target: string | { runId?: string | null; workItemId?: string | null }): { command: string; args: string } {
+  const runId = typeof target === 'string' ? target : target.runId ?? null
+  if (runId !== null) {
+    if (typeof runId !== 'string' || !GUID.test(runId)) throw new Error('not a run id')
+    return { command: PLUGIN_STEP_COMMAND, args: runId }
+  }
+  const workItemId = typeof target === 'string' ? null : target.workItemId ?? null
+  if (typeof workItemId !== 'string' || !GUID.test(workItemId)) throw new Error('not a work item id')
+  return { command: PLUGIN_STEP_COMMAND, args: `${WORK_ITEM_FLAG} ${workItemId}` }
 }

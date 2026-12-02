@@ -58,6 +58,9 @@ export interface HealthInput {
   /** A newer devorch is published or already installed (`updateNotice` in supervision.ts); shown last, at the
    * band's right edge, while everything else is healthy too. Optional so older callers compose unchanged. */
   updateNotice?: string | null
+  /** A watch the mod lost and did not restore (DEV-176 AC-10, `lostWatchHint` in supervision.ts): what was lost and
+   * why, by slug and reason only. Optional so older callers compose unchanged. */
+  lostHint?: string | null
 }
 
 export interface ViewToggles {
@@ -200,7 +203,7 @@ function stateWord(d: DerivedState): string {
 
 /**
  * The right-side segments, in order and each only when true: Stop-hook armed, `offline: <reason>`, the rung label
- * for rungs 2-4, wake broken, wake: poll, the update hint, the settings hint, then the new-version notice (the
+ * for rungs 2-4, wake broken, wake: poll, the update hint, the settings hint, a lost watch, then the new-version notice (the
  * rightmost, in the info tone). Empty when everything is healthy and no newer version is known.
  */
 export function healthSegments(h: HealthInput, rung: Rung | null): Segment[] {
@@ -215,6 +218,7 @@ export function healthSegments(h: HealthInput, rung: Rung | null): Segment[] {
   if (h.pollMode) out.push({ text: 'wake: poll', tone: 'muted' })
   if (h.updateHint) out.push({ text: h.updateHint, tone: 'muted' })
   if (h.settingsHint) out.push({ text: h.settingsHint, tone: 'muted' })
+  if (h.lostHint) out.push({ text: h.lostHint, tone: 'warn' })
   if (h.updateNotice && !h.updateHint) out.push({ text: h.updateNotice, tone: 'info' })
   return out
 }
@@ -251,7 +255,15 @@ function debugSegments(runs: readonly RunInput[], now: number): Segment[] {
 
 // ---- the composer ----------------------------------------------------------------------------------------------
 
-export const NO_RUN_HINT = 'not watching a run · /devorch-watch <runId>'
+/**
+ * The idle text when nothing is watched (DEV-176 AC-9): centred on the work item, the unit the progress bar (DEV-190)
+ * tracks, not on a run. Watching one run is still possible (`/devorch-watch <runId>`) but is not the headline. It never
+ * shows while a watch, auto-attached or not, is held: the composer shows the watch instead.
+ */
+export const NO_WORK_ITEM_HINT = 'No work item tracked · /devorch-watch <work item>'
+
+/** The `/devorch-watch` answer with nothing watched: the same work-item-centred text, plus the optional base URL. */
+export const NO_WORK_ITEM_REPLY = `${NO_WORK_ITEM_HINT} [baseUrl]`
 
 export function composeStatus(input: ComposeInput): Composed {
   const { runs, health, toggles, mainTurnActive, now } = input
@@ -259,7 +271,7 @@ export function composeStatus(input: ComposeInput): Composed {
   let right: Segment[]
 
   if (runs.length === 0) {
-    left = [{ text: NO_RUN_HINT, tone: 'muted' }]
+    left = [{ text: NO_WORK_ITEM_HINT, tone: 'muted' }]
     right = healthSegments(health, null)
   } else if (runs.length === 1) {
     const r = runs[0] as RunInput

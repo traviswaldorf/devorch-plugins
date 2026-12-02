@@ -180,7 +180,18 @@ mod asks the CLI once (`devorch work-item wait <id> --seconds 0`, a read that ne
 id (exit 0) or not (66, then it is watched as a run id, exactly as before). `/devorch-unwatch <slug|id|runId|all>`
 stops one or all.
 
-- A work-item watch is display only: it never wakes the session (only a run watch armed by the step skill does).
+- Its run positions never wake the session (only a run watch armed by the step skill does). An answered question on
+  it does: the mod reads the item's questions as refs and statuses only (`devorch work-item questions`, no text),
+  shows `<slug>: BQ-2 answered` and, with `watch.wakeOnAnswer` (default on), submits `/devorch:step <runId>` for the
+  item's run, or `/devorch:step --work-item <id>` when it has none. The first read after a (re)connect only records
+  the statuses, so a restart never replays old answers.
+- Auto-watch (`watch.autoWatch`, default on): the step skill's watch of a run also watches the run's work item, and
+  sdlc-drive watches the item it starts. Without the skills, calling this plugin's `start_run`,
+  `start_sdlc_for_issue` or `get_next_instruction` watches the item too (another DevOrch MCP server's calls do not,
+  since its backend may differ), unless you unwatched that item in this session. A run linked to this session from
+  elsewhere, without one of those calls here, is not auto-watched. Such a watch ends when the item is archived or deleted, when its current run
+  is done and no turn is running, or when the session ends; `/devorch-watch <slug>` makes it yours, and then only
+  archive or delete end it. With nothing watched the status line reads `No work item tracked · /devorch-watch <work item>`.
 - It keeps running when its run ends; it stops itself, with a toast naming the slug, when the item is archived or
   deleted (or is not in the active workspace). After `devorch update` it restarts on the new version, as a run watch
   does (the child exits 79 and is respawned with `--since`).

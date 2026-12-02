@@ -1,8 +1,8 @@
 ---
 name: step
-argument-hint: "<runId> [--expect workflow=<key>,from=<stage>,until=<stage>]"
-description: Processes the next instruction of a DevOrch run by dispatching its work to a devorch:step-worker subagent, keeping the main thread as a thin orchestrator; the companion mod wakes it for the next one (push) or /loop does (poll). TRIGGERS - devorch step, next devorch step, step this run, loop devorch run. USE WHEN - driving a DevOrch SDLC run one instruction at a time with /devorch:step <runId>, woken by the companion mod or repeated with /loop /devorch:step <runId>.
-allowed-tools: mcp__plugin_devorch_api__get_next_instruction, mcp__plugin_devorch_api__apply_instruction_result, mcp__plugin_devorch_api__get_run_position, mcp__plugin_devorch_api__raise_blocker, mcp__devorch__companion, Bash(uv run scripts/worktree_manage.py *), Bash(uv run scripts/app_run.py *)
+argument-hint: "<runId> [--expect workflow=<key>,from=<stage>,until=<stage>] | --work-item <workItemId>"
+description: Processes the next instruction of a DevOrch run by dispatching its work to a devorch:step-worker subagent, keeping the main thread as a thin orchestrator; the companion mod wakes it for the next one (push) or /loop does (poll). TRIGGERS - devorch step, next devorch step, step this run, loop devorch run. USE WHEN - driving a DevOrch SDLC run one instruction at a time with /devorch:step <runId>, woken by the companion mod or repeated with /loop /devorch:step <runId>; or woken with /devorch:step --work-item <workItemId> after a question on a watched work item was answered.
+allowed-tools: mcp__plugin_devorch_api__get_next_instruction, mcp__plugin_devorch_api__apply_instruction_result, mcp__plugin_devorch_api__get_run_position, mcp__plugin_devorch_api__raise_blocker, mcp__devorch__companion, Bash(uv run scripts/worktree_manage.py *), Bash(uv run scripts/app_run.py *), Bash(devorch work-item questions *), Bash(*devorch.exe work-item questions *), Bash(*/devorch work-item questions *)
 ---
 
 # DevOrch Step
@@ -21,6 +21,20 @@ call `get_context_for_instruction`. The worker does all of that. The only output
 server this session has (for example `mcp__devorch-local-mcp__<verb>`); never mix two servers within one run, because
 they may point at different backends. A `devorch` command you run yourself from Bash takes `--actor ai`, so it is
 recorded as the agent's; one you hand the user to run (such as `devorch blocker answer`) does not.
+
+## `--work-item <workItemId>`: an answered question on a watched work item
+
+The companion mod submits `/devorch:step --work-item <workItemId>` when a question on a work item this session
+watches is answered and the item has no run this session steps (the mod already showed `<slug>: BQ-n answered`).
+Handle that firing before anything else, and skip the rest of this skill unless it names a run:
+
+1. Run `<devorch> work-item questions <workItemId> --json --actor ai`, where `<devorch>` is the CLI the companion
+   reports (`{action: "status"}` → `cli.path`), else `devorch` on PATH. It prints refs and statuses only, never question
+   text: `{slug, workItemId, currentRunId, archived, questions: [{key, kind, status}]}`.
+2. If `currentRunId` is set, carry on as `/devorch:step <currentRunId>` from the **Wake** check below: the run can move.
+3. Otherwise print one line, `<slug>: <keys of RESOLVED questions> answered; no run to step`, and end the turn. Don't
+   start a run, don't schedule a wakeup and don't read the questions' text: the person decides what comes next (for
+   example `/devorch:sdlc-drive`, or `start_run`).
 
 ## Wake: check it at the start of every firing
 

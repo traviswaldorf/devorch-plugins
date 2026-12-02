@@ -2,7 +2,7 @@ import { atom, update } from 'claude-code'
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
 import {
-  EventDispatcher, LineSplitter, SETTLE_MS, afterHealthyChild, cliSupports, clearsPendingWake, decideWake,
+  EXIT, EventDispatcher, LineSplitter, SETTLE_MS, afterHealthyChild, cliSupports, clearsPendingWake, decideWake,
   parseAnswerArgs, parseEnvelope, positionOf, wakeCommand, type LadderState, type PlatformEventEnvelope,
 } from './core.ts'
 import {
@@ -21,8 +21,19 @@ import {
   onWorkItemLine, planWatch, probeArgv, probeOutcome, underCap, watchKeyOf, workItemToastText, workItemWaitArgv,
   workItemWatchArgv, latestFor, unwatchReplyText, type ProbeOutcome, type StoppedWatch,
   installRoot, parsePointer, parseUpdateState, updateFiles, updateNotice, UPDATE_NOTICE_POLL_MS,
+  KNOWN_EXITS, canUseEvents, desiredPresets, eventsArgv, forgetUnwatched, isTerminal, lostToastText, lostWatchHint, notWatchedReply,
+  presetIdOf, presetsFilePath, presetsFileText, presetsSignature, recordUnwatched, restoreUnwatched,
+  type PresetSource, type UnwatchReason, type UnwatchedEntry, type WatchOrigin,
+  QUESTIONS_TIMEOUT_MS, WORK_ITEM_QUESTIONS_FEATURE, desiredSubscriptions, questionsArgv,
+  PRESETS_REPORT_AFTER, presetsRetryDelayMs, presetsWriteToastText,
+  AUTO_WATCH_TOOLS, unwatchedByUser, workItemOfToolCall,
 } from './supervision.ts'
-import { composeStatus, finishedToastText, timerWanted, type ComposeInput, type SlugState, type ViewToggles } from './status-compose.ts'
+import {
+  INITIAL_BAND, bandReducer, parseEventsLine, type BandState, type LossReason,
+  INITIAL_QUESTIONS, QUESTIONS_DEBOUNCE_MS, decideAnswerWake, lifecycleUnwatch, parseQuestionsRead, questionToastText,
+  questionsAfterRead, questionsRebaseline, sessionEndUnwatches, subscriptionOf, type QuestionsState,
+} from './reducers.ts'
+import { NO_WORK_ITEM_REPLY, composeStatus, finishedToastText, timerWanted, type ComposeInput, type SlugState, type ViewToggles } from './status-compose.ts'
 import { bandRow, isVsCodeSurface, statusLineText } from './band-model.ts'
 import { registerBand } from './band.tsx'
 
@@ -42,11 +53,20 @@ const bandAtom = atom({ plugin: 'devorch', key: 'band' }, null)
  * Long-lived loops (one per watched run) keep running after that hook returns, as the host's spawn example shows.
  *
  * Invariants (design-L0 Domain Integrity Constraints):
- * - only `wakeCommand(runId)` reaches `$.command.run`: the plugin's step skill (`devorch:step`) with a run id the
- *   mod validated (CC-4);
+ * - only `wakeCommand(...)` reaches `$.command.run`: the plugin's step skill (`devorch:step`) with a run id, or
+ *   `--work-item` and a work item id, that the mod validated (CC-4, DEV-176 AC-16);
+ * - an answered question on a watched work item toasts `<slug>: <ref> answered` and, with `watch.wakeOnAnswer`, wakes
+ *   the session (DEV-176 AC-1); the question list is read through `devorch work-item questions`, which prints refs and
+ *   statuses only (AC-8);
+ * - a work item the session starts on is watched with origin `auto` (`watch.autoWatch`) and unwatched when it is
+ *   deleted, archived, its current run is DONE with no turn running, or the session ends (AC-7);
  * - no blocker or question text in the status line, toasts, tool results, command replies or the log (CC-4, D19);
  * - no wake inside a main-loop turn or within SETTLE_MS of its end (CC-5), none while the Stop-hook host is armed (CC-6);
- * - one long-lived `devorch run watch` child per watched run on rungs 1-2, zero processes per event (AC-4);
+ * - one long-lived `devorch events` child per base URL on rungs 1-2 when the CLI offers it (DEV-176 AC-6): each watch
+ *   is a set of presets in a file the mod rewrites (the host gives a spawned child no live stdin); otherwise (an older
+ *   CLI, `watch.transport` longpoll) one long-lived `devorch run watch` child per watched run; zero processes per
+ *   event (AC-4);
+ * - a watch that ends records why (`unwatched` in `$.state`), so a lost watch is reported, never silent (DEV-188);
  * - a work-item watch (DEV-168) runs one long-lived `devorch work-item watch` child, follows run switches through one
  *   `onRunSwitch`, never wakes the session (TQ-3) and names only the slug in replies, toasts and the band (AC-7);
  * - the mod reaches the server only through the CLI's argv and stdout: no HTTP call, no token.
@@ -61,6 +81,9 @@ const TOOL = 'mcp__devorch__companion'
 const STOP_HOOK_MARKER = '.claude/hooks/interactive-loop/state/armed.json'
 /** How long tool `watch` waits for the first envelope or child exit before it answers (D16). */
 const FIRST_SIGNAL_MS = 5_000
+/** How long a shared events child may take to exit on its own after its presets file says closed (it flushes the run
+ * presets' capture first) before the mod kills it. */
+const CLOSE_GRACE_MS = 10_000
 
 type Run = {
   entry: WatchEntry
@@ -99,6 +122,57 @@ type Run = {
   lastEventAt: number | null
   /** The duration of the last CLI call the mod made for this run (`run wait` or `run context`), ms (debug strip). */
   lastRttMs: number | null
+  /** The watch is a set of presets on its base URL's shared `devorch events` child (DEV-176 phase 3), not a child of
+   * its own. Cleared when it falls back to today's per-watch path (an older CLI, rung 3 polls, rung 4). */
+  viaEvents: boolean
+  /** The questions reducer's state for a work-item watch (DEV-176 phase 4): null baseline until the first read. */
+  questions: QuestionsState
+  /** The debounced question read, if one is scheduled. */
+  questionsTimer: Timer | null
+  /** A question read is in flight; `questionsAgain` asks for one more when it ends. */
+  questionsReading: boolean
+  questionsAgain: boolean
+  /** An answered question wants a wake (re-evaluated when the session is idle); `answerPending`: one was submitted and
+   * no turn has consumed it yet. `answerRunId`: the current run the last read named (the run form of the wake). */
+  answerWanted: boolean
+  answerPending: boolean
+  answerRunId: string | null
+}
+
+/** The fields every new watch starts with for the phase-4 features. */
+function questionFields(): Pick<Run, 'questions' | 'questionsTimer' | 'questionsReading' | 'questionsAgain' | 'answerWanted' | 'answerPending' | 'answerRunId'> {
+  return { questions: INITIAL_QUESTIONS, questionsTimer: null, questionsReading: false, questionsAgain: false, answerWanted: false, answerPending: false, answerRunId: null }
+}
+
+/** Who armed a watch (`manual` for anything saved before DEV-176 phase 4). */
+function originOf(run: Run): WatchOrigin {
+  return run.entry.origin === 'auto' ? 'auto' : 'manual'
+}
+
+/**
+ * The one `devorch events` child of a base URL (DEV-176 AC-6). Its watches are presets in `file`, which the mod rewrites
+ * whenever the set changes (a watch, an unwatch, a work item's run switch); the child applies each change itself, so a
+ * change never respawns it. Its ladder is the watch ladder, shared by every watch it carries.
+ */
+type EventsChild = {
+  baseUrl: string
+  file: string
+  ladder: LadderState
+  proc: AsyncGenerator<unknown, unknown> | null
+  band: BandState
+  /** The child wrote a ready line of this mod's protocol at least once (a usage exit before it means fall back). */
+  everReady: boolean
+  /** Restarted on purpose (a new transcript path): its exit is not a death. */
+  respawn: boolean
+  stopped: boolean
+  /** The signature of the presets last written (`presetsSignature`). */
+  written: string | null
+  /** Serializes the file writes, so the last set written is the last set computed. */
+  writing: Promise<void>
+  /** Presets writes that failed in a row (AC-10); reset by the next write that lands. */
+  writeFailures: number
+  /** The pending retry of a failed presets write. */
+  writeRetry: Timer | null
 }
 
 /** A work-item watch's display name: its slug (always known: from the key, the probe or a line). */
@@ -112,13 +186,17 @@ type Cli = { ok: boolean; reason: string; exe: string | null; version: string | 
 type Ops = {
   watch: (runId: string, baseUrl: unknown, lastToken?: string | null) => Promise<Run>
   /** A work-item watch by slug or id (DEV-168); `slug` is the display name when the key is an id. */
-  watchWorkItem: (key: string, slug: string | null, baseUrl: unknown, lastToken?: string | null) => Promise<Run>
+  watchWorkItem: (key: string, slug: string | null, baseUrl: unknown, lastToken?: string | null, origin?: WatchOrigin) => Promise<Run>
+  /** Auto-watch (DEV-176 AC-7): attach the work item of a run this session drives, once its slug is known. */
+  autoAttach: (run: Run) => Promise<void>
+  /** Auto-watch (DEV-176 AC-7, TQ-11): watch the work item a DevOrch tool call of this session opened or drove. */
+  autoWatchSlug: (slug: string) => Promise<void>
   /** The one non-parking probe that tells a work item id from a run id (TQ-1). */
   probe: (id: string, baseUrl: unknown) => Promise<ProbeOutcome>
   /** Handshake once when the CLI is not known yet, so the features list is current. */
   ensureCli: () => Promise<void>
-  /** Stop a watch by its map key. */
-  unwatch: (key: string) => Promise<void>
+  /** Stop a watch by its map key, remembering why (`user` when the session asked). */
+  unwatch: (key: string, reason?: UnwatchReason) => Promise<void>
   firstSignal: (run: Run) => Promise<void>
   evaluateAll: () => void
   answer: (slug: string, blockerRef: string, text: string) => Promise<string>
@@ -138,6 +216,17 @@ type Ops = {
 export const register: Register = (on, options) => {
   registerBand(on)
   const runs = new Map<string, Run>()
+  /** The shared `devorch events` child of each base URL (DEV-176 AC-6): at most one per URL, none with no watch. */
+  const children = new Map<string, EventsChild>()
+  /** Watches that ended and why, newest first, kept in `$.state` with the watched set (AC-10, DEV-188). */
+  let unwatchedList: UnwatchedEntry[] = []
+  /** Why this session no longer uses the events child (its ready line spoke another protocol, or it exited with a usage
+   * error before ready): every watch then runs today's per-watch child (AC-15). Null while events is usable. */
+  let eventsOff: string | null = null
+  /** The last write of each presets file, so a closed child's final write never lands after its successor's. */
+  const fileWrites = new Map<string, Promise<void>>()
+  /** Children told to close whose process has not exited yet (AC-6: a new child of their base URL waits for them). */
+  const closing = new Set<EventsChild>()
   const dispatcher = new EventDispatcher(() => {})
   let ops: Ops | null = null
   let cli: Cli = { ok: false, reason: 'not started', exe: null, version: null, features: [] }
@@ -203,10 +292,14 @@ export const register: Register = (on, options) => {
       idleForMs: idleForMs(),
       lastDecision: diag.decision ?? null,
       lastSubmit: diag.submit ?? null,
+      // DEV-176: one events child per base URL, or why the session runs per-watch children; ended watches and why.
+      events: { children: [...children.values()].filter((c) => !c.stopped).map((c) => ({ baseUrl: c.baseUrl, rung: c.ladder.rung })), off: eventsOff },
+      unwatched: unwatchedList.map((u) => ({ kind: u.kind, ...(u.kind === 'run' ? { runId: u.id } : { workItem: u.slug ?? u.id }), reason: u.reason, at: u.at })),
       runs: [...runs.values()]
         .filter((r) => !runId || r.key === runId)
         .map((r) => ({
           kind: r.entry.kind,
+          origin: originOf(r),
           ...(r.entry.kind === 'workItem' ? { workItem: r.entry.slug } : {}),
           ...runStatus({ runId: r.currentRunId ?? '', baseUrl: r.entry.baseUrl, pendingWake: r.pendingWake, latest: r.latest, ladder: r.ladder, claim: r.claim }),
           ...(r.currentRunId === null ? { runId: null } : {}),
@@ -271,8 +364,11 @@ export const register: Register = (on, options) => {
 
     /** What the composer sees: no run, work-item or instruction id goes in, so none can come out (AC-1, AC-15). */
     function composeInput(): ComposeInput {
+      // A work item whose current run this session also watches as a run shows once, as that run (auto-watch attaches
+      // the work item of the run the step skill drives, DEV-176 AC-7).
+      const shown = [...runs.values()].filter((r) => !(r.entry.kind === 'workItem' && r.currentRunId !== null && runs.has(r.currentRunId)))
       return {
-        runs: [...runs.values()].map((r) => {
+        runs: shown.map((r) => {
           const p = r.latest ? positionOf(r.latest) : null
           return {
             latest: p,
@@ -295,6 +391,7 @@ export const register: Register = (on, options) => {
           updateHint: cli.ok && cli.version ? updateHint(modVersion, cli.version, cli.features) : null,
           settingsHint: settingsHint(settings),
           updateNotice: updateNoticeText,
+          lostHint: lostWatchHint(unwatchedList, now()),
         },
         toggles,
         mainTurnActive: turnRunning,
@@ -340,7 +437,14 @@ export const register: Register = (on, options) => {
     // ---- the watched set in $.state (D10) ----------------------------------------------------------------------
 
     async function persist(): Promise<void> {
-      const value = { runs: [...runs.values()].map((r) => ({ ...r.entry, ...(r.lastToken ? { lastToken: r.lastToken } : {}) })) }
+      const value = {
+        runs: [...runs.values()].map((r) => ({
+          ...r.entry,
+          ...(r.lastToken ? { lastToken: r.lastToken } : {}),
+          ...(r.entry.kind === 'workItem' && r.workItemId ? { workItemId: r.workItemId } : {}),
+        })),
+        unwatched: unwatchedList,
+      }
       try {
         await $.state.set({ plugin: 'devorch', key: 'watched' }, value)
       } catch {
@@ -351,7 +455,127 @@ export const register: Register = (on, options) => {
     // ---- wakes (D2, D3, CC-5, CC-6) ----------------------------------------------------------------------------
 
     function evaluateAll(): void {
-      for (const run of runs.values()) evaluate(run)
+      for (const run of [...runs.values()]) {
+        evaluate(run)
+        if (run.entry.kind !== 'workItem') continue
+        evaluateAnswer(run)
+        // An auto-watched item whose run went DONE during a turn ends once the session is idle (BQ-4).
+        void checkLifecycle(run)
+      }
+    }
+
+    // ---- answered questions: toast and wake (DEV-176 phase 4, AC-1) ----------------------------------------------
+
+    function canReadQuestions(): boolean {
+      return cli.ok && cli.features.includes(WORK_ITEM_QUESTIONS_FEATURE)
+    }
+
+    /** Read the work item's question list after `delayMs` (a change debounces; a (re)subscribe or resync reads at once). */
+    function scheduleQuestionsRead(run: Run, delayMs: number): void {
+      if (run.stopped || run.entry.kind !== 'workItem' || !canReadQuestions()) return
+      if (run.questionsReading) {
+        run.questionsAgain = true
+        return
+      }
+      run.questionsTimer?.cancel()
+      run.questionsTimer = $.clock.after(delayMs, () => {
+        run.questionsTimer = null
+        void readQuestions(run)
+      })
+    }
+
+    /** One `devorch work-item questions` read: the reducer turns it into answered refs (none on a baseline read). Only
+     * refs, statuses and ids come back from the CLI, and only refs reach the toast (CC-4). */
+    async function readQuestions(run: Run): Promise<void> {
+      const exe = cli.exe
+      if (!exe || run.stopped || run.entry.kind !== 'workItem') return
+      run.questionsReading = true
+      let read: ReturnType<typeof parseQuestionsRead> = null
+      try {
+        const started = now()
+        const r = await $.process.run(questionsArgv(exe, run.workItemId ?? run.entry.key, run.entry.baseUrl), { timeoutMs: QUESTIONS_TIMEOUT_MS })
+        run.lastRttMs = now() - started
+        read = r.exitCode === 0 ? parseQuestionsRead(r.stdout) : null
+        if (!read) log(run.key, 'questions-read-failed', { exitCode: r.exitCode })
+      } catch {
+        log(run.key, 'questions-read-failed')
+      } finally {
+        run.questionsReading = false
+      }
+      if (run.stopped) return
+      if (read) {
+        const r = questionsAfterRead(run.questions, read)
+        run.questions = r.state
+        run.answerRunId = read.currentRunId
+        if (r.answered.length > 0) {
+          $.ui.toast(questionToastText(itemSlug(run), r.answered))
+          log(run.key, 'answered', { why: r.answered.join(',') })
+          run.answerWanted = true
+          evaluateAnswer(run)
+        }
+      }
+      if (run.questionsAgain) {
+        run.questionsAgain = false
+        scheduleQuestionsRead(run, QUESTIONS_DEBOUNCE_MS)
+      }
+    }
+
+    /** Wake the session for an answered question when the policy allows it now; a turn or the settle window defers it
+     * (turn.complete re-evaluates), anything else drops it (the toast already showed the answer). */
+    function evaluateAnswer(run: Run): void {
+      if (!run.answerWanted || run.stopped) return
+      const decision = decideAnswerWake({
+        wakeOnAnswer: settings.wakeOnAnswer,
+        modWakes: modWakes(settings.wakeMode),
+        stopHookArmed,
+        turnRunning,
+        idleForMs: idleForMs(),
+        wakePending: run.answerPending,
+        workItemId: run.workItemId,
+        currentRunId: run.answerRunId,
+        runWatched: run.answerRunId !== null && runs.has(run.answerRunId),
+      })
+      diag.decision = { at: now(), wake: decision.wake, ...(decision.wake ? { why: 'answer' } : { reason: decision.reason }) }
+      if (decision.wake) {
+        run.answerWanted = false
+        run.answerPending = true
+        const command = decision.command
+        $.clock.after(0, () => void submitAnswer(run, command))
+        $.clock.after(WAKE_EXPIRY_MS, () => {
+          run.answerPending = false
+        })
+      } else if (decision.retryInMs !== undefined) {
+        $.clock.after(decision.retryInMs, () => evaluateAnswer(run))
+      } else if (!turnRunning) {
+        run.answerWanted = false
+      }
+    }
+
+    async function submitAnswer(run: Run, command: { command: string; args: string }): Promise<void> {
+      stopHookArmed = await $.fs.exists(`${cwd}/${STOP_HOOK_MARKER}`).catch(() => false)
+      if (stopHookArmed || run.stopped || turnRunning) {
+        run.answerPending = false
+        redraw()
+        return
+      }
+      log(run.key, 'answer-wake-submitted', { why: command.args.startsWith('--') ? 'work-item' : 'run' })
+      try {
+        await $.command.run(command)
+      } catch {
+        run.answerPending = false
+        $.ui.toast('Could not wake the session for the answer; run /devorch:step yourself')
+        log(run.key, 'answer-wake-rejected')
+      }
+    }
+
+    /** The auto-watch lifecycle on a position (DEV-176 AC-7): an auto-watched item ends when its current run is DONE and
+     * no turn runs. Deletion and archive arrive through their own paths. */
+    async function checkLifecycle(run: Run): Promise<void> {
+      if (run.stopped || run.entry.kind !== 'workItem') return
+      const why = lifecycleUnwatch({ origin: originOf(run), turnRunning, latest: run.latest })
+      if (why === null) return
+      $.ui.toast(`${itemSlug(run)}: run done; stopped watching`)
+      await unwatch(run.key, why)
     }
 
     function evaluate(run: Run): void {
@@ -447,6 +671,13 @@ export const register: Register = (on, options) => {
     async function onLine(run: Run, line: string): Promise<void> {
       const envelope = parseEnvelope(line)
       if (!envelope || run.stopped) return
+      return onEnvelope(run, envelope)
+    }
+
+    /** One envelope of a watch, from its own child's line or from a position line of the shared events child (the
+     * same envelope bytes either way, so the band, claims and wakes behave as before). */
+    async function onEnvelope(run: Run, envelope: PlatformEventEnvelope): Promise<void> {
+      if (run.stopped) return
       run.lastEventAt = now()
       if (run.entry.kind === 'workItem') return onWorkItemEnvelope(run, envelope)
       const d = dedupe(run.lastToken, envelope)
@@ -476,12 +707,18 @@ export const register: Register = (on, options) => {
       }
       redraw()
       await dispatcher.dispatch(envelope)
-      if (terminal === 'seen') {
-        $.ui.toast(finishedToastText(await settledSlug(run), run.latest ? positionOf(run.latest) : null))
-        await unwatch(run.key)
-        return
-      }
+      if (terminal === 'seen') return finishRun(run)
       evaluate(run)
+      // A run watch child exits 0 after its terminal line and the watch ends then; the shared child keeps running, so
+      // the same ending is scheduled here, after the wake evaluate() may have queued (that runs first, at 0 ms too).
+      if (run.viaEvents && isTerminal(envelope)) $.clock.after(0, () => void finishRun(run))
+    }
+
+    /** The run ended: toast it and stop watching, as after a run watch child's exit 0. */
+    async function finishRun(run: Run): Promise<void> {
+      if (run.stopped) return
+      $.ui.toast(finishedToastText(await settledSlug(run), run.latest ? positionOf(run.latest) : null))
+      await unwatch(run.key, 'finished')
     }
 
     /**
@@ -494,14 +731,21 @@ export const register: Register = (on, options) => {
       const a = onWorkItemLine({ runId: run.currentRunId, lastToken: run.lastToken }, envelope)
       if (a.kind === 'skip') return
       run.lastToken = a.token
+      // The first line names the item's ExternalId: its question and lifecycle keys can be subscribed now (phase 4).
+      const learnedId = run.workItemId !== a.workItemId
       run.workItemId = a.workItemId
+      if (learnedId && run.viaEvents) syncPresetsOf(run)
       if (run.entry.slug !== a.slug) run.entry = { ...run.entry, slug: a.slug }
       run.slug = { kind: 'ok', slug: a.slug }
       void persist()
       log(run.key, 'line', { token: a.token, rung: run.ladder.rung })
       signalFirst(run)
       if (a.runSwitched) onRunSwitch(run)
+      const runMoved = run.currentRunId !== a.runId
       run.currentRunId = a.runId
+      // On the shared child the work item's current run is a run.position preset too (capture, local hooks): a new
+      // current run rewrites the presets file, which unsubscribes the old run and presets the new one (G-24).
+      if (runMoved && run.viaEvents) syncPresetsOf(run)
       run.latest = a.latest
       run.step = nextStepClock(run.step, a.latest ? positionOf(a.latest) : null, now())
       redraw()
@@ -509,7 +753,8 @@ export const register: Register = (on, options) => {
       // work-item.position line, so a work-item watch looks to it exactly like a run watch.
       if (a.latest) await dispatcher.dispatch(a.latest)
       if (a.toast) $.ui.toast(a.toast)
-      if (a.unwatch) await unwatch(run.key)
+      if (a.unwatch) await unwatch(run.key, 'archived')
+      else await checkLifecycle(run)
     }
 
     /** The one place a work-item watch moves to a new run (AC-1, G-16): the band row starts over on the new run (its
@@ -536,8 +781,12 @@ export const register: Register = (on, options) => {
       checkHandBack(run)
     }
 
+    /** Start (or restart) a watch's source: a set of presets on its base URL's shared events child when the CLI offers
+     * it (DEV-176 AC-6), else today's per-watch child (AC-15). */
     async function superviseWatch(run: Run): Promise<void> {
       if (!cli.exe) return offline(run)
+      if (eventsUsable()) return attach(run)
+      run.viaEvents = false
       while (!run.stopped && (run.ladder.rung === 1 || run.ladder.rung === 2)) {
         // Read per spawn: a re-handshake after exit 79 may have resolved a different executable.
         const exe = cli.exe
@@ -584,14 +833,14 @@ export const register: Register = (on, options) => {
           const after = afterWorkItemExit(before, code, run.entry.slug, now())
           if (after.unwatch) {
             $.ui.toast(after.toast)
-            await unwatch(run.key)
+            await unwatch(run.key, code === 66 ? 'not-found' : 'child-exit')
             return
           }
           setLadder(run, after.ladder)
         } else {
           if (code === 0) {
             $.ui.toast(finishedToastText(await settledSlug(run), run.latest ? positionOf(run.latest) : null))
-            await unwatch(run.key)
+            await unwatch(run.key, 'finished')
             return
           }
           setLadder(run, afterWatchExit(before, code, now()))
@@ -640,7 +889,7 @@ export const register: Register = (on, options) => {
         signalFirst(run)
         if (run.entry.kind === 'workItem' && exitCode === 66) {
           $.ui.toast(workItemToastText(itemSlug(run), 'not-found'))
-          await unwatch(run.key)
+          await unwatch(run.key, 'not-found')
           return
         }
         const outcome = afterPoll(exitCode, failures)
@@ -661,6 +910,306 @@ export const register: Register = (on, options) => {
           return superviseWatch(run)
         }
       }
+    }
+
+    // ---- the shared events child, one per base URL (DEV-176 phase 3) ---------------------------------------------
+
+    /** The session can run watches on a shared events child: the CLI offers it, the transport is realtime, the plugin
+     * data folder (where the presets file lives) is known, and no child of this session fell back (AC-15). */
+    function eventsUsable(): boolean {
+      return eventsOff === null && dataDir !== '' && cli.ok && canUseEvents(cli.features, settings.watchTransport, settings.eventsEnabled)
+    }
+
+    /** The watches a child carries right now. */
+    function attachedRuns(child: EventsChild): Run[] {
+      return [...runs.values()].filter((r) => r.viaEvents && !r.stopped && r.entry.baseUrl === child.baseUrl)
+    }
+
+    function presetSourceOf(r: Run): PresetSource {
+      return r.entry.kind === 'run'
+        ? { kind: 'run', runId: r.entry.runId, lastToken: r.lastToken }
+        : { kind: 'workItem', key: r.entry.key, currentRunId: r.currentRunId, lastToken: r.lastToken, workItemId: r.workItemId, questions: canReadQuestions() }
+    }
+
+    /** Write the child's presets file when its set changed (`force`: always, before a spawn, so each preset is seeded
+     * with its watch's current token). Writes are chained, so the file always ends at the last set computed. The file
+     * also lists each watched work item's question and lifecycle subscriptions (DEV-176 phase 4). */
+    function writePresets(child: EventsChild, force = false): Promise<void> {
+      const sources = attachedRuns(child).map(presetSourceOf)
+      const specs = desiredPresets(sources)
+      const subscriptions = desiredSubscriptions(sources)
+      const sig = presetsSignature(specs, subscriptions)
+      if (!force && sig === child.written) return child.writing
+      child.written = sig
+      return writeFile(child, presetsFileText(specs, false, subscriptions), (ok) => afterPresetsWrite(child, sig, ok))
+    }
+
+    /** One write of a child's presets file, after every earlier write of that file (of this child or a closed one).
+     * `done` hears whether this write landed. */
+    function writeFile(child: EventsChild, text: string, done?: (ok: boolean) => void): Promise<void> {
+      const before = fileWrites.get(child.file) ?? Promise.resolve()
+      const write = before
+        .then(() => $.fs.write(child.file, text))
+        .then(() => done?.(true), () => {
+          log('-', 'presets-write-failed', { why: child.baseUrl })
+          done?.(false)
+        })
+      fileWrites.set(child.file, write)
+      child.writing = write
+      return write
+    }
+
+    /**
+     * A presets write landed or failed (AC-10: a watch change is never dropped silently). A failure forgets the
+     * signature, so the next write is not skipped as unchanged, and retries with backoff until a write lands; past
+     * PRESETS_REPORT_AFTER failures the session is told once, and told again when the watches are back.
+     */
+    function afterPresetsWrite(child: EventsChild, sig: string, ok: boolean): void {
+      if (ok) {
+        if (child.writeFailures >= PRESETS_REPORT_AFTER) $.ui.toast(presetsWriteToastText(child.baseUrl, 'restored'))
+        child.writeFailures = 0
+        return
+      }
+      if (child.written === sig) child.written = null
+      if (child.stopped) return
+      child.writeFailures++
+      if (child.writeFailures === PRESETS_REPORT_AFTER) $.ui.toast(presetsWriteToastText(child.baseUrl, 'failing'))
+      child.writeRetry?.cancel()
+      child.writeRetry = $.clock.after(presetsRetryDelayMs(child.writeFailures), () => {
+        child.writeRetry = null
+        if (!child.stopped) void writePresets(child)
+      })
+    }
+
+    /** A watch's set changed on its child (a work item's run switch): rewrite the presets file. */
+    function syncPresetsOf(run: Run): void {
+      const child = children.get(run.entry.baseUrl)
+      if (child && !child.stopped) void writePresets(child)
+    }
+
+    /** Put a watch on its base URL's child, starting the child when there is none: watching more items never starts
+     * another process (AC-6, G-7). The watch shares the child's ladder. */
+    function attach(run: Run): void {
+      run.viaEvents = true
+      const baseUrl = run.entry.baseUrl
+      let child = children.get(baseUrl)
+      if (child && !child.stopped) {
+        run.ladder = child.ladder
+        void writePresets(child)
+        redraw()
+        return
+      }
+      child = {
+        baseUrl, file: presetsFilePath(dataDir, baseUrl), ladder: { rung: 1, restarts: 0, reason: 'watching' }, proc: null,
+        band: INITIAL_BAND, everReady: false, respawn: false, stopped: false, written: null, writing: Promise.resolve(),
+        writeFailures: 0, writeRetry: null,
+      }
+      children.set(baseUrl, child)
+      run.ladder = child.ladder
+      redraw()
+      void superviseChild(child)
+    }
+
+    /** The child's ladder moved: every watch it carries shows the same rung (and toasts as a watch child did). */
+    function setChildLadder(child: EventsChild, ladder: LadderState): void {
+      child.ladder = ladder
+      for (const r of attachedRuns(child)) setLadder(r, ladder)
+    }
+
+    /**
+     * The shared child's life: the watch ladder of `superviseWatch`, once per base URL. Every (re)spawn first writes the
+     * whole presets file, so a restarted child replays every watch (the registry replay) and its resync makes each
+     * preset re-read. 79 re-handshakes and respawns at once; 75, a crash or a kill climbs rung 2 with backoff. A usage
+     * exit before the first ready line, or a ready line of another protocol, means this CLI's events is not the one this
+     * mod speaks: the session falls back to per-watch children (AC-15). Past rung 2, each watch takes today's path from
+     * the rung the child reached (rung-3 one-shot polls that retry the watch, or rung 4 offline), so a watch is restored
+     * or reported, never silently dropped (AC-10).
+     */
+    async function superviseChild(child: EventsChild): Promise<void> {
+      while (!child.stopped && (child.ladder.rung === 1 || child.ladder.rung === 2)) {
+        const exe = cli.exe
+        if (!exe) break
+        if (attachedRuns(child).length === 0) return closeChild(child)
+        // A child of this base URL that is still closing reads the same presets file: let it exit first, so a watch
+        // re-added inside its close grace never leaves two children on one base URL (AC-6).
+        await untilClosed(child.baseUrl)
+        if (child.stopped) return
+        await writePresets(child, true)
+        const heal = $.clock.after(HEAL_MS, () => setChildLadder(child, afterHealthyChild(child.ladder)))
+        let code: number | null = null
+        let unsupported = false
+        child.band = INITIAL_BAND
+        try {
+          const proc = $.process.spawn({ argv: eventsArgv(exe, child.baseUrl, child.file, captureArg(cli.features, transcriptPath)) })
+          child.proc = proc
+          log('events', 'spawn', { rung: child.ladder.rung, why: child.baseUrl })
+          const splitter = new LineSplitter()
+          read: for (;;) {
+            const piece = await proc.next()
+            if (piece.done) {
+              code = piece.value.code
+              break
+            }
+            if (piece.value.stream !== 'stdout') continue
+            for (const line of splitter.push(piece.value.text)) {
+              if ((await onEventsLine(child, line)) === 'unsupported') {
+                unsupported = true
+                await child.proc?.return(undefined) // ends the stream, which kills the child
+                break read
+              }
+            }
+          }
+          if (!unsupported) for (const line of splitter.flush()) await onEventsLine(child, line)
+        } catch {
+          code = null // could not start, or killed
+        } finally {
+          heal.cancel()
+          child.proc = null
+          closing.delete(child)
+        }
+        if (child.stopped) return
+        if (child.respawn) {
+          child.respawn = false
+          log('events', 'respawn', { rung: child.ladder.rung, why: child.baseUrl })
+          continue
+        }
+        log('events', 'exit', { exitCode: code, rung: child.ladder.rung, why: child.baseUrl })
+        if (unsupported) return fallBack(child, 'the CLI events protocol is not 1')
+        if (code !== null && !KNOWN_EXITS.includes(code) && !child.everReady) return fallBack(child, `devorch events exited ${code} (usage)`)
+        const before = child.ladder
+        // An exit 0 the mod did not ask for (it only closes the file when no watch is left) is a death like any other.
+        setChildLadder(child, afterWatchExit(before, code === 0 ? EXIT.transport : code, now()))
+        if (isFreeUpdateRespawn(before, child.ladder, code)) {
+          // DEV-167 A6 on the shared child: re-handshake, then respawn onto the new version with every preset.
+          await handshake()
+          if (!cli.ok) break
+          if (!eventsUsable()) return fallBack(child, 'the updated CLI has no events')
+          continue
+        }
+        if (child.ladder.rung === 2) await $.clock.sleep(respawnDelayMs(child.ladder.restarts)).catch(() => {})
+      }
+      if (child.stopped) return
+      // Rung 3 or 4 (or no CLI): the shared child is gone; every watch it carried continues on today's per-watch path.
+      child.stopped = true
+      if (children.get(child.baseUrl) === child) children.delete(child.baseUrl)
+      const ladder: LadderState = cli.exe ? child.ladder : { rung: 4, restarts: child.ladder.restarts, reason: cli.reason }
+      for (const run of attachedRuns(child)) {
+        run.viaEvents = false
+        setLadder(run, ladder)
+        if (ladder.rung === 3) void pollLoop(run)
+        else offline(run)
+      }
+    }
+
+    /** Wait until no closing child of this base URL is alive: it exits on the closed file, or is killed after
+     * CLOSE_GRACE_MS; the extra second covers that kill. */
+    async function untilClosed(baseUrl: string): Promise<void> {
+      const deadline = now() + CLOSE_GRACE_MS + 1_000
+      while ([...closing].some((c) => c.baseUrl === baseUrl && c.proc) && now() < deadline) {
+        await $.clock.sleep(100).catch(() => {})
+      }
+    }
+
+    /** This session stops using events (AC-15): each watch the child carried restarts on its own per-watch child. */
+    function fallBack(child: EventsChild, why: string): void {
+      eventsOff = why
+      child.stopped = true
+      if (children.get(child.baseUrl) === child) children.delete(child.baseUrl)
+      log('events', 'fallback', { why })
+      for (const run of attachedRuns(child)) {
+        run.viaEvents = false
+        run.ladder = { rung: 1, restarts: 0, reason: 'watching' }
+        void superviseWatch(run)
+      }
+      redraw()
+    }
+
+    /** No watch is left on the child: write the closed file, so it stops every run preset's duties (the capture
+     * flushes) and exits 0 on its own; it is killed if it has not after CLOSE_GRACE_MS. */
+    function closeChild(child: EventsChild): void {
+      if (child.stopped && !child.proc) return
+      child.stopped = true
+      if (children.get(child.baseUrl) === child) children.delete(child.baseUrl)
+      child.written = null
+      child.writeRetry?.cancel()
+      child.writeRetry = null
+      if (child.proc) closing.add(child)
+      void writeFile(child, presetsFileText([], true))
+      const proc = child.proc
+      if (proc) $.clock.after(CLOSE_GRACE_MS, () => void proc.return(undefined).catch(() => {}))
+      log('events', 'close', { why: child.baseUrl })
+    }
+
+    /** One line of a shared child: the band reducer decides; this routes its action to the watch that owns the preset. */
+    async function onEventsLine(child: EventsChild, line: string): Promise<'ok' | 'unsupported'> {
+      const parsed = parseEventsLine(line)
+      if (!parsed) return 'ok'
+      const r = bandReducer(child.band, parsed)
+      child.band = r.state
+      const a = r.action
+      if (a.kind === 'ready') {
+        if (!a.supported) return 'unsupported'
+        child.everReady = true
+        return 'ok'
+      }
+      if (a.kind === 'resync') {
+        log('events', 'resync', { why: child.baseUrl })
+        // Every question key re-reads, silently: what changed while the child was away is a new baseline (G-26).
+        for (const w of attachedRuns(child)) {
+          if (w.entry.kind !== 'workItem' || !w.workItemId) continue
+          w.questions = questionsRebaseline()
+          scheduleQuestionsRead(w, 0)
+        }
+        return 'ok'
+      }
+      // DEV-176 phase 4: the question and lifecycle keys of a watched work item (`q:<id>`, `wil:<id>`).
+      const keyed = parsed.type === 'subscribed' || parsed.type === 'change' ? null : a.kind === 'lost' ? subscriptionOf(a.sub) : null
+      if (parsed.type === 'subscribed') {
+        const s = subscriptionOf(parsed.id)
+        const owner = s ? attachedRuns(child).find((w) => w.entry.kind === 'workItem' && w.workItemId === s.workItemId) : undefined
+        if (s?.feature === 'questions' && owner) {
+          owner.questions = questionsRebaseline()
+          scheduleQuestionsRead(owner, 0)
+        }
+        return 'ok'
+      }
+      if (parsed.type === 'change') {
+        for (const sub of parsed.subs) {
+          const s = subscriptionOf(sub)
+          const owner = s ? attachedRuns(child).find((w) => w.entry.kind === 'workItem' && w.workItemId === s.workItemId) : undefined
+          if (!s || !owner) continue
+          if (s.feature === 'questions') scheduleQuestionsRead(owner, QUESTIONS_DEBOUNCE_MS)
+          else if (lifecycleUnwatch({ origin: originOf(owner), turnRunning, change: parsed }) === 'deleted') {
+            $.ui.toast(workItemToastText(itemSlug(owner), 'not-found'))
+            await unwatch(owner.key, 'deleted')
+          }
+        }
+        return 'ok'
+      }
+      if (keyed && a.kind === 'lost') {
+        // A refused question or lifecycle key: the watch keeps its position (band), and the loss is reported, never
+        // silent (AC-10): the toast names the slug, the feature and the reason code only.
+        const owner = attachedRuns(child).find((w) => w.entry.kind === 'workItem' && w.workItemId === keyed.workItemId)
+        log(owner?.key ?? 'events', 'sub-lost', { why: `${keyed.feature} ${a.reason}` })
+        if (owner) $.ui.toast(`${itemSlug(owner)}: ${keyed.feature === 'questions' ? 'question' : 'lifecycle'} updates are off (${a.reason})`)
+        return 'ok'
+      }
+      if (a.kind !== 'position' && a.kind !== 'lost') return 'ok'
+      // A preset no watch owns is a work item's current-run preset (capture and hooks only): its lines are not read.
+      const owner = attachedRuns(child).find((w) => presetIdOf(w.entry) === a.sub)
+      if (!owner) return 'ok'
+      if (a.kind === 'position') await onEnvelope(owner, a.envelope)
+      else await lose(owner, a.reason)
+      return 'ok'
+    }
+
+    /** A preset ended without the mod asking (refused, gone, or refused again after a reconnect): report it by name
+     * and reason and remember why, so a later claimed/handback says so (AC-10, DEV-188). */
+    async function lose(run: Run, reason: LossReason): Promise<void> {
+      if (run.stopped) return
+      $.ui.toast(lostToastText(run.slug, reason))
+      log(run.key, 'lost', { why: reason })
+      await unwatch(run.key, reason)
     }
 
     /** Rung 4: no source; `healthy: false` hands the wake to the skill. Retries the handshake every 10 minutes. */
@@ -759,8 +1308,10 @@ export const register: Register = (on, options) => {
         latest: null, lastToken, pendingWake: false, claim: NO_CLAIM, expiry: null, retry: null, child: null, stopped: false,
         reportedHealthy: false, handedBack: false, firstSignal: [], sawFirst: false, retryWatch: false,
         slug: { kind: 'pending' }, slugLookup: null, step: null, lastEventAt: null, lastRttMs: null, respawn: false,
+        viaEvents: false, ...questionFields(),
       }
       runs.set(runId, run)
+      unwatchedList = forgetUnwatched(unwatchedList, 'run', runId)
       await persist()
       log(runId, 'watch')
       redraw()
@@ -786,25 +1337,32 @@ export const register: Register = (on, options) => {
      * names it everywhere (AC-7); no `run context` lookup runs (the lines carry the slug). Refused offline, with no
      * spawn, when the CLI does not advertise work-item-watch (AC-6).
      */
-    async function watchWorkItem(rawKey: string, slug: string | null, baseUrl: unknown, lastToken: string | null = null): Promise<Run> {
+    async function watchWorkItem(rawKey: string, slug: string | null, baseUrl: unknown, lastToken: string | null = null, origin: WatchOrigin = 'manual'): Promise<Run> {
       const key = rawKey.toLowerCase()
       const existing = watchedWorkItem(key, slug)
       if (existing) {
         if (existing.ladder.rung === 4) void retryOffline(existing)
+        // An explicit (manual) watch of an auto-watched item makes it the person's: the lifecycle no longer ends it.
+        if (origin === 'manual' && originOf(existing) === 'auto') {
+          existing.entry = { ...existing.entry, origin: 'manual' }
+          void persist()
+        }
         return existing
       }
       // A GUID key is shown by the slug its probe found; it is never a display name (AC-7).
       if (slug === null && isRunId(key)) throw new Error('a work item id needs its slug (probe it first)')
       const shown = slug ?? key
-      const entry = { kind: 'workItem' as const, key, slug: shown, baseUrl: await defaultBaseUrl(baseUrl), addedAt: now() }
+      const entry = { kind: 'workItem' as const, key, slug: shown, baseUrl: await defaultBaseUrl(baseUrl), addedAt: now(), ...(origin === 'auto' ? { origin } : {}) }
       const run: Run = {
         entry, key: watchKeyOf(entry), currentRunId: null, workItemId: null,
         ladder: { rung: 1, restarts: 0, reason: 'watching' },
         latest: null, lastToken, pendingWake: false, claim: NO_CLAIM, expiry: null, retry: null, child: null, stopped: false,
         reportedHealthy: false, handedBack: false, firstSignal: [], sawFirst: false, retryWatch: false,
         slug: { kind: 'ok', slug: shown }, slugLookup: null, step: null, lastEventAt: null, lastRttMs: null, respawn: false,
+        viaEvents: false, ...questionFields(),
       }
       runs.set(run.key, run)
+      unwatchedList = forgetUnwatched(unwatchedList, 'workItem', key)
       await persist()
       log(run.key, 'watch')
       redraw()
@@ -881,21 +1439,32 @@ export const register: Register = (on, options) => {
       run.stopped = true
       run.expiry?.cancel()
       run.retry?.cancel()
+      run.questionsTimer?.cancel()
       signalFirst(run)
       try {
         await run.child?.return(undefined) // ends the loop, which kills the child
       } catch {
         // already gone
       }
+      if (!run.viaEvents) return
+      // On the shared child a watch is only its presets: drop them, and close the child when it carries no watch.
+      const child = children.get(run.entry.baseUrl)
+      if (!child || child.stopped) return
+      if (attachedRuns(child).length === 0) closeChild(child)
+      else void writePresets(child)
     }
 
-    async function unwatch(rawKey: string): Promise<void> {
+    /** Stop a watch and remember why (DEV-188: a later claimed/handback for the run names the reason). */
+    async function unwatch(rawKey: string, reason: UnwatchReason = 'user'): Promise<void> {
       const key = rawKey.toLowerCase()
       const run = runs.get(key)
       if (!run) return
       await stop(run)
       runs.delete(key)
-      log(key, 'unwatch')
+      unwatchedList = recordUnwatched(unwatchedList, run.entry.kind === 'run'
+        ? { kind: 'run', id: run.entry.runId, slug: run.slug.kind === 'ok' ? run.slug.slug : null, reason, at: now() }
+        : { kind: 'workItem', id: run.entry.key, slug: run.entry.slug, reason, at: now() })
+      log(key, 'unwatch', { why: reason })
       await persist()
       redraw()
     }
@@ -1028,8 +1597,51 @@ export const register: Register = (on, options) => {
       updatePoll?.cancel()
       settingsPending?.cancel()
       syncTimer(false)
+      // The watches the mod armed itself end with the session, recorded as such (AC-7); a manual watch is restored
+      // by the next session from $.state.
+      for (const key of sessionEndUnwatches([...runs.values()].map((r) => ({ key: r.key, origin: originOf(r) })))) await unwatch(key, 'session-end')
       for (const run of [...runs.values()]) await stop(run)
       await flushLog()
+    }
+
+    /**
+     * Auto-watch (DEV-176 AC-7, G-8): the step skill's `watch {runId}` attaches the run's work item too, with origin
+     * `auto`, once the run's slug is known (its one `run context` lookup). Off with `watch.autoWatch` false, on a CLI
+     * without work-item watches, or at the watch cap. The work item then carries the question and lifecycle keys; the
+     * band shows the run once (`composeInput`).
+     */
+    async function autoAttach(run: Run): Promise<void> {
+      if (!settings.autoWatch || run.entry.kind !== 'run' || !canWatchWorkItems(cli.features)) return
+      const slug = await settledSlug(run)
+      if (run.stopped || slug.kind !== 'ok') return
+      if (watchedWorkItem(slug.slug.toLowerCase(), slug.slug)) return
+      if (!underCap([...runs.keys()], `wi:${slug.slug.toLowerCase()}`).ok) return
+      try {
+        await watchWorkItem(slug.slug, slug.slug, run.entry.baseUrl, null, 'auto')
+        log(run.key, 'auto-watch')
+      } catch {
+        log(run.key, 'auto-watch-failed')
+      }
+    }
+
+    /**
+     * Auto-watch from a DevOrch tool call (DEV-176 AC-7, TQ-11): the session opened or drove a run of this work item
+     * through the plugin's MCP server, with or without the skills. Same rules as `autoAttach`: off with
+     * `watch.autoWatch` false, on a CLI without work-item watches, at the watch cap, or when the person unwatched the
+     * item in this session.
+     */
+    async function autoWatchSlug(slug: string): Promise<void> {
+      if (!settings.autoWatch || settings.apiBase === null) return
+      if (watchedWorkItem(slug.toLowerCase(), slug) || unwatchedByUser(unwatchedList, slug)) return
+      await ensureCli()
+      if (!canWatchWorkItems(cli.features)) return
+      if (!underCap([...runs.keys()], `wi:${slug.toLowerCase()}`).ok) return
+      try {
+        await watchWorkItem(slug, slug, undefined, null, 'auto')
+        log(`wi:${slug.toLowerCase()}`, 'auto-watch-tool')
+      } catch {
+        log(`wi:${slug.toLowerCase()}`, 'auto-watch-failed')
+      }
     }
 
     function claim(run: Run, action: 'claimed' | 'handback', instructionId: string): void {
@@ -1040,6 +1652,8 @@ export const register: Register = (on, options) => {
 
     function mainTurnStarted(): void {
       for (const run of runs.values()) {
+        // The woken step skill (or the person) is running: an answer wake is consumed too.
+        run.answerPending = false
         if (!clearsPendingOnTurnStart(undefined, run.pendingWake)) continue
         run.pendingWake = false
         run.expiry?.cancel()
@@ -1071,9 +1685,17 @@ export const register: Register = (on, options) => {
         log(run.key, 'respawn-requested', {})
         void run.child.return(undefined)
       }
+      // The shared events child carries every run preset's capture: restart it once with the new --capture; its
+      // respawn rewrites the presets file first, so every watch is replayed (DEV-176 phase 3).
+      for (const child of children.values()) {
+        if (child.stopped || !child.proc) continue
+        child.respawn = true
+        log('events', 'respawn-requested', { why: child.baseUrl })
+        void child.proc.return(undefined)
+      }
     }
 
-    ops = { watch, watchWorkItem, probe, ensureCli, unwatch, firstSignal, evaluateAll, answer, claim, mainTurnStarted, setToggle, redraw, shutdown, respawnWatches }
+    ops = { watch, watchWorkItem, autoAttach, autoWatchSlug, probe, ensureCli, unwatch, firstSignal, evaluateAll, answer, claim, mainTurnStarted, setToggle, redraw, shutdown, respawnWatches }
 
     let settingsPoll: Timer | null = null
 
@@ -1104,8 +1726,10 @@ export const register: Register = (on, options) => {
             'ScheduleWakeup with wake.fallbackWakeupSeconds; "unavailable": wakeMode push but the companion is ' +
             'unhealthy, report and stop), plus healthy, config and each watched run\'s rung, control, lease and open ' +
             'blocker refs. watch {runId, baseUrl?}: arm the watch for a run this session drives (answers after the ' +
-            'first event, at most 5 s, with the same wake field). watch {workItem, baseUrl?}: follow a work item (slug ' +
-            'or id) across its runs for the status band only; it never wakes the session. unwatch {runId} or ' +
+            'first event, at most 5 s, with the same wake field); with watch.autoWatch it also follows the run\'s work ' +
+            'item. watch {workItem, baseUrl?}: follow a work item (slug or id) across its runs (sdlc-drive calls it when ' +
+            'it starts work on one); its position never wakes the session, but an answered question on it toasts ' +
+            '"<slug>: BQ-n answered" and, with watch.wakeOnAnswer, wakes it. unwatch {runId} or ' +
             '{workItem}: stop. claimed {runId, ' +
             'instructionId}: call right after get_next_instruction returns CONTINUE, so that a blocker answered on ' +
             'this session\'s own lease wakes it. handback {runId, instructionId}: call right after ' +
@@ -1115,14 +1739,14 @@ export const register: Register = (on, options) => {
             properties: {
               action: { type: 'string', enum: ['status', 'watch', 'unwatch', 'claimed', 'handback'] },
               runId: { type: 'string', description: 'SdlcRun external id (GUID).' },
-              workItem: { type: 'string', description: 'A work item slug or external id (GUID), for watch and unwatch; display only, never wakes.' },
+              workItem: { type: 'string', description: 'A work item slug or external id (GUID), for watch and unwatch.' },
               instructionId: { type: 'string', description: 'The instruction id (GUID), for claimed and handback.' },
               baseUrl: { type: 'string', description: 'The DevOrch API base URL the run lives on, when not the default.' },
             },
             required: ['action'],
           },
         })],
-        ['/devorch-watch', () => $.command.register({ name: 'devorch-watch', description: 'Watch a DevOrch work item (slug or id: follows its runs) or one run (no argument: list watches).', argumentHint: '[slug|id|runId] [baseUrl]', immediate: true })],
+        ['/devorch-watch', () => $.command.register({ name: 'devorch-watch', description: 'Watch a DevOrch work item (slug or id: follows its runs; a run id watches one run). No argument: list watches.', argumentHint: '[work item] [baseUrl]', immediate: true })],
         ['/devorch-unwatch', () => $.command.register({ name: 'devorch-unwatch', description: 'Stop watching a DevOrch work item or run.', argumentHint: '<slug|id|runId|all>', immediate: true })],
         ['/devorch-answer', () => $.command.register({ name: 'devorch-answer', description: 'Answer an open DevOrch blocker.', argumentHint: '<slug> <ref> <answer...>', immediate: true })],
         ['/devorch-status', () => $.command.register({ name: 'devorch-status', description: 'Show or set the DevOrch status view: the step timer and the debug strip.', argumentHint: '[timer|debug] [on|off]', immediate: true })],
@@ -1160,9 +1784,11 @@ export const register: Register = (on, options) => {
       const held = await $.state.get({ plugin: 'devorch', key: 'watched' }).catch(() => ({ value: undefined }))
       // No --since on restore: the session lost `latest` with the reload, so it needs the current position now,
       // not the next change (a parked run would otherwise leave the restored watch with nothing to wake on).
+      unwatchedList = restoreUnwatched(held.value)
       for (const entry of restoreWatched(held.value)) {
+        // A work item's id is learned again from its first line (no probe needed).
         if (entry.kind === 'run') await watch(entry.runId, entry.baseUrl, null)
-        else await watchWorkItem(entry.key, entry.slug, entry.baseUrl, null)
+        else await watchWorkItem(entry.key, entry.slug, entry.baseUrl, null, entry.origin ?? 'manual')
       }
       redraw()
     })()
@@ -1239,6 +1865,22 @@ export const register: Register = (on, options) => {
     }
   })
 
+  // ---- auto-watch from the plugin's own DevOrch tools (DEV-176 AC-7, TQ-11) -------------------------------------
+
+  // A session that opens or drives a run with these tools directly, without the skills, watches that run's work item.
+  // The watch starts in the background after the tool answered, and nothing here can change or fail the call.
+  on('tool.call', { tool: AUTO_WATCH_TOOLS }, async ($, e, next) => {
+    const result = await next(e)
+    try {
+      const text = (result as { deny?: unknown; text?: unknown }).deny === undefined ? (result as { text?: unknown }).text : undefined
+      const slug = workItemOfToolCall(String(e.tool), e as unknown as Record<string, unknown>, text)
+      if (slug && ops) void ops.autoWatchSlug(slug).catch(() => {})
+    } catch {
+      // the tool's result stands whatever happens here
+    }
+    return result
+  })
+
   // ---- the model tool (D6, D16) ---------------------------------------------------------------------------------
 
   on('tool.run', { tool: TOOL }, async ($, e) => {
@@ -1274,13 +1916,19 @@ export const register: Register = (on, options) => {
         slug = probed.slug
       }
       let run: Run
+      // A skill's watch of a work item (sdlc-drive) is the session starting work on it: an auto-watch (AC-7, G-8).
+      const origin: WatchOrigin = settings.autoWatch ? 'auto' : 'manual'
       try {
-        run = await ops.watchWorkItem(key, slug, input.baseUrl)
+        run = await ops.watchWorkItem(key, slug, input.baseUrl, null, origin)
       } catch (error) {
         return reply({ watching: false, reason: error instanceof Error ? error.message : 'watch failed' })
       }
       await ops.firstSignal(run)
-      return reply({ watching: runs.has(run.key), kind: 'workItem', workItem: run.entry.kind === 'workItem' ? run.entry.slug : null, wakes: false })
+      // Ids, a slug, an enum and booleans only (CC-4). `wakes`: an answered question on it wakes the session (AC-1).
+      return reply({
+        watching: runs.has(run.key), kind: 'workItem', workItem: run.entry.kind === 'workItem' ? run.entry.slug : null,
+        origin: originOf(run), wakes: settings.wakeOnAnswer && modWakes(settings.wakeMode),
+      })
     }
     if (input.action === 'watch') {
       const runId = String(input.runId ?? '')
@@ -1294,6 +1942,8 @@ export const register: Register = (on, options) => {
         return reply({ watching: false, healthy: false, reason: error instanceof Error ? error.message : 'watch failed' })
       }
       await ops.firstSignal(run)
+      // Auto-watch: the run's work item follows once its slug is known (in the background; the reply does not wait).
+      void ops.autoAttach(run)
       const h = healthOf(run)
       run.reportedHealthy = h.healthy
       return reply({ watching: runs.has(runId), ...h, wake: wakePolicy(settings.wakeMode, h, settings.fallbackWakeupSeconds) })
@@ -1304,7 +1954,9 @@ export const register: Register = (on, options) => {
     }
     if (input.action === 'claimed' || input.action === 'handback') {
       const run = typeof input.runId === 'string' ? runs.get(input.runId) : undefined
-      if (!run) return reply({ ok: false, reason: 'run not watched: call watch first' })
+      // DEV-188: a run the mod stopped watching says why (finished, refused, lost on a reconnect, ...), never just
+      // "not watched", so the step skill can re-arm the watch knowing what dropped it.
+      if (!run) return reply(notWatchedReply(unwatchedList, typeof input.runId === 'string' ? input.runId : ''))
       if (!isInstructionId(input.instructionId)) return reply({ ok: false, reason: 'instructionId must be a GUID' })
       ops.claim(run, input.action, input.instructionId)
       return reply({ ok: true, claimedInstructionId: run.claim.claimedInstructionId })
@@ -1333,7 +1985,8 @@ export const register: Register = (on, options) => {
     if ('error' in parsed) return { text: parsed.error }
     if (parsed.list) {
       const rows = [...runs.values()].map(listRow)
-      return { text: rows.length ? rows.join('\n') : 'Not watching anything. /devorch-watch <slug|id|runId> [baseUrl]' }
+      // DEV-176 AC-9: the empty answer is about work items (the idle text of the status line); runs are not the headline.
+      return { text: rows.length ? rows.join('\n') : NO_WORK_ITEM_REPLY }
     }
     if (!ops) return { text: 'DevOrch companion not started' }
     await ops.ensureCli()

@@ -85,7 +85,8 @@ declare module 'claude-code' {
   }
   interface PluginState {
     'devorch': {
-      watched: { runs: DevorchWatchEntry[] }
+      /** The watched set and, since DEV-176, the watches that ended and why (ids, slugs and enums only). */
+      watched: { runs: DevorchWatchEntry[]; unwatched?: { kind: 'run' | 'workItem'; id: string; slug: string | null; reason: string; at: number }[] }
       /** The status band row `redraw` writes and `hooks/band.tsx` draws above the prompt; null draws nothing. */
       band: DevorchBandRow | null
     }

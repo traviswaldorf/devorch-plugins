@@ -121,7 +121,10 @@ companion mod (push, realtime) or `/loop` with `ScheduleWakeup` (poll, timed). D
 1. If the companion tool `mcp__devorch__companion` exists, call it with
    `{action: "watch", runId: <runExternalId>}`; add `baseUrl` only when the run lives on a different server from
    `<apiBase>` (for example a worktree slot). Read **`wake.effective`** from the answer and don't re-derive it from
-   `healthy`.
+   `healthy`. Then call it once more with `{action: "watch", workItem: <workItemSlug>}` (same `baseUrl` rule): this
+   session has started work on the work item, so the mod follows it (auto-watch, DEV-176): an answered question on it
+   shows `<slug>: BQ-n answered` and wakes the session, and the mod stops watching it when it is archived or deleted,
+   its run is done, or the session ends.
 2. Branch on it:
 
    | `wake.effective` | Start the run with |

@@ -29,6 +29,11 @@ export const CLI_OPTIONS = {
   // DEV-168: the work-item watch child, its one-shot sibling (rung 3) and the non-parking GUID probe (TQ-1).
   'work-item watch': ['--since', '--transport', '--base-url'],
   'work-item wait': ['--since', '--seconds', '--base-url'],
+  // DEV-176 phase 3: the one shared child per base URL. Its presets come from a file the mod rewrites (the host gives a
+  // spawned child no live stdin), so --presets-file is the control channel.
+  events: ['--base-url', '--presets-file', '--surface', '--capture'],
+  // DEV-176 phase 4: the text-free question list behind the question toasts.
+  'work-item questions': ['--json', '--base-url'],
   'blocker answer': ['--stdin', '--json', '--base-url'],
   // DEV-168 AC-19: the handshake passes the settings layers too, so version reports the transport the child uses.
   version: ['--json', '--settings-from', '--plugin-option'],
@@ -211,6 +216,20 @@ export function probeArgv(exe: string, id: string, baseUrl: string): string[] {
 
 /** How long the mod lets the probe take. */
 export const PROBE_TIMEOUT_MS = 15_000
+
+/** The `version --json` feature that offers `devorch work-item questions` (DEV-176 phase 4). */
+export const WORK_ITEM_QUESTIONS_FEATURE = 'work-item-questions'
+
+/** `devorch work-item questions <slug|id> --json --base-url <url>`: the text-free question list the questions reducer
+ * reads after an `SdlcQuestion` change (refs, kinds and statuses only; the CLI drops every text member). */
+export function questionsArgv(exe: string, key: string, baseUrl: string): string[] {
+  assertWorkItemKey(key)
+  if (!isBaseUrl(baseUrl)) throw new Error('invalid base URL')
+  return [exe, 'work-item', 'questions', key, '--json', '--base-url', baseUrl]
+}
+
+/** How long the mod lets one question read take. */
+export const QUESTIONS_TIMEOUT_MS = 15_000
 
 export type ProbeOutcome =
   | { kind: 'workItem'; slug: string; workItemId: string; envelope: PlatformEventEnvelope }
@@ -892,6 +911,9 @@ export const VIEW_KEYS = {
   longPollSeconds: 'watch.longPollSeconds',
   watchTransport: 'watch.transport',
   updateChannel: 'update.channel',
+  autoWatch: 'watch.autoWatch',
+  wakeOnAnswer: 'watch.wakeOnAnswer',
+  eventsEnabled: 'events.enabled',
 } as const
 
 /** `devorch config get --json --settings-from <dir> [--plugin-option name=value]...`: the one resolve, run at start and
@@ -951,6 +973,15 @@ export interface Settings {
   watchTransport: WatchTransport | null
   /** `update.channel`: which channel's cached version the update notice compares against (`latest` when unset). */
   updateChannel: string
+  /** `watch.autoWatch` (DEV-176, BQ-1): watch the work item the session starts working on, and drop it again when it
+   * is archived, deleted, its current run is done or the session ends. True when the view has no such key. */
+  autoWatch: boolean
+  /** `watch.wakeOnAnswer` (DEV-176, BQ-2): an answered question on a watched work item wakes the session (else it
+   * only toasts). True when the view has no such key. */
+  wakeOnAnswer: boolean
+  /** `events.enabled` (DEV-176): hear changes through one shared `devorch events` child per base URL when the CLI
+   * offers it; false keeps today's per-watch children. True when the view has no such key. */
+  eventsEnabled: boolean
   /** Where each value came from, as the CLI names it (`.devorch/settings.json`, `env (DEVORCH_WAKE_MODE)`, ...). */
   origins: Record<string, string>
   root: string | null
@@ -966,7 +997,7 @@ export interface Settings {
 /** Before the first resolve: nothing is known yet (the status reports `unresolved`; no watch starts without a base). */
 export const UNRESOLVED: Settings = {
   apiBase: null, wakeMode: 'auto', fallbackWakeupSeconds: FALLBACK_WAKEUP_DEFAULT, longPollSeconds: WAIT_SECONDS, watchTransport: null,
-  updateChannel: 'latest', origins: {}, root: null, files: [], warnings: [], errors: [], resolved: false,
+  updateChannel: 'latest', autoWatch: true, wakeOnAnswer: true, eventsEnabled: true, origins: {}, root: null, files: [], warnings: [], errors: [], resolved: false,
 }
 
 /** The view's values as the mod's settings. Values are validated defensively (the CLI already typed them). */
@@ -989,6 +1020,9 @@ export function settingsFromView(view: ConfigView): Settings {
     longPollSeconds: num(VIEW_KEYS.longPollSeconds, LONG_POLL_RANGE, WAIT_SECONDS),
     watchTransport: (WATCH_TRANSPORTS as readonly unknown[]).includes(transport) ? (transport as WatchTransport) : null,
     updateChannel: (['latest', 'next'] as unknown[]).includes(get(VIEW_KEYS.updateChannel)?.value) ? (get(VIEW_KEYS.updateChannel)!.value as string) : 'latest',
+    autoWatch: get(VIEW_KEYS.autoWatch)?.value !== false,
+    wakeOnAnswer: get(VIEW_KEYS.wakeOnAnswer)?.value !== false,
+    eventsEnabled: get(VIEW_KEYS.eventsEnabled)?.value !== false,
     origins,
     root: view.root ?? null,
     files: view.files.map((f) => f.path).filter(nonEmpty),
@@ -1090,6 +1124,10 @@ export function runStatus(r: RunView & { baseUrl: string; pendingWake: boolean; 
 
 // ---- the watched set kept in $.state (D10) ------------------------------------------------------------------
 
+/** Who armed a watch: the person or a skill by hand (`manual`), or the mod following the session's work (`auto`,
+ * DEV-176 phase 4). Entries saved before DEV-176 restore as `manual`. */
+export type WatchOrigin = 'manual' | 'auto'
+
 /** A watched run (today's entry shape; an older mod's `{runId, ...}` entries restore as these). */
 export interface RunWatchEntry {
   kind: 'run'
@@ -1097,6 +1135,7 @@ export interface RunWatchEntry {
   baseUrl: string
   lastToken?: string
   addedAt: number
+  origin?: WatchOrigin
 }
 
 /** A watched work item (DEV-168): `key` is what the child is given (a slug, or the ExternalId the probe resolved);
@@ -1108,6 +1147,9 @@ export interface WorkItemWatchEntry {
   baseUrl: string
   lastToken?: string
   addedAt: number
+  origin?: WatchOrigin
+  /** The work item's ExternalId once a line named it (DEV-176: the work-item-centred registry). */
+  workItemId?: string
 }
 
 export type WatchEntry = RunWatchEntry | WorkItemWatchEntry
@@ -1129,11 +1171,13 @@ export function restoreWatched(value: unknown): WatchEntry[] {
     if (!raw || typeof raw !== 'object' || !isBaseUrl(raw.baseUrl)) continue
     const addedAt = typeof raw.addedAt === 'number' ? raw.addedAt : 0
     const token = typeof raw.lastToken === 'string' ? { lastToken: raw.lastToken } : {}
+    const origin = raw.origin === 'auto' ? { origin: 'auto' as const } : {}
     let entry: WatchEntry | null = null
     if ((raw.kind === undefined || raw.kind === 'run') && isRunId(raw.runId)) {
-      entry = { kind: 'run', runId: raw.runId.toLowerCase(), baseUrl: raw.baseUrl, addedAt, ...token }
+      entry = { kind: 'run', runId: raw.runId.toLowerCase(), baseUrl: raw.baseUrl, addedAt, ...token, ...origin }
     } else if (raw.kind === 'workItem' && isWorkItemKey(raw.key) && isSlug(raw.slug)) {
-      entry = { kind: 'workItem', key: raw.key.toLowerCase(), slug: raw.slug, baseUrl: raw.baseUrl, addedAt, ...token }
+      const id = isRunId(raw.workItemId) ? { workItemId: raw.workItemId.toLowerCase() } : {}
+      entry = { kind: 'workItem', key: raw.key.toLowerCase(), slug: raw.slug, baseUrl: raw.baseUrl, addedAt, ...token, ...origin, ...id }
     }
     if (!entry || keys.has(watchKeyOf(entry))) continue
     keys.add(watchKeyOf(entry))
@@ -1339,4 +1383,296 @@ export function nextStepClock(prev: StepClock | null, p: RunPositionData | null,
 export function claimsCurrent(claim: ClaimState, p: RunPositionData | null): boolean {
   if (claim.claimedInstructionId === null || !p || typeof p.instructionId !== 'string') return false
   return p.instructionId.toLowerCase() === claim.claimedInstructionId
+}
+
+// ---- the shared events child (DEV-176 phase 3) ----------------------------------------------------------------------
+
+/** The `version --json` feature that offers `devorch events` (NDJSON protocol v1, position presets, --presets-file). */
+export const EVENTS_FEATURE = 'events'
+
+/** The `ready.protocol` this mod speaks; any other ready line falls back to per-watch children (AC-15). */
+export const EVENTS_PROTOCOL = 1
+
+/**
+ * Whether the mod runs one `devorch events` child per base URL instead of one child per watch: the CLI advertises
+ * `events` (and work-item watches, which every events CLI has) and the user's `watch.transport` is not `longpoll`
+ * (events is realtime only, DEC-4: a long-poll user keeps today's per-watch children), and `events.enabled` is not
+ * false. Otherwise nothing changes (AC-15).
+ */
+export function canUseEvents(features: readonly string[], transport: WatchTransport | null, enabled = true): boolean {
+  return enabled && features.includes(EVENTS_FEATURE) && canWatchWorkItems(features) && transport !== 'longpoll'
+}
+
+/**
+ * `devorch events --base-url <url> --presets-file <file> --surface mod [--capture <transcript>]`: the one long-lived
+ * child of a base URL. The presets come from the file the mod rewrites (`presetsFileText`), because the host writes a
+ * spawned child's stdin once and closes it. `capture` comes from `captureArg` (DEV-172), so it rides every run preset.
+ */
+export function eventsArgv(exe: string, baseUrl: string, presetsFile: string, capture: string | null): string[] {
+  if (!isBaseUrl(baseUrl)) throw new Error('invalid base URL')
+  if (!isAbsolutePath(presetsFile) || /[\r\n\0]/.test(presetsFile)) throw new Error('invalid presets file')
+  return [exe, 'events', '--base-url', baseUrl, '--presets-file', presetsFile, '--surface', 'mod', ...(capture ? ['--capture', capture] : [])]
+}
+
+/** The presets file of a base URL in the plugin's data folder: one file per base URL, named from the URL. */
+export function presetsFilePath(dataDir: string, baseUrl: string): string {
+  const name = baseUrl.toLowerCase().replace(/^https?:\/\//, '').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80)
+  return `${dataDir.replace(/[\\/]+$/, '')}/events-${name || 'default'}.json`
+}
+
+export type PresetKind = typeof RUN_POSITION | typeof WORK_ITEM_POSITION
+
+/** One position preset the shared child holds (the CLI's `preset` op). */
+export interface PresetSpec {
+  id: string
+  preset: PresetKind
+  target: string
+  since: string | null
+}
+
+/** A preset id: `run:<runId>` for a run, `wi:<key>` for a work item (lower-case, so a watch has one id). */
+export function presetIdOf(w: { kind: 'run'; runId: string } | { kind: 'workItem'; key: string }): string {
+  return w.kind === 'run' ? `run:${w.runId.toLowerCase()}` : `wi:${w.key.toLowerCase()}`
+}
+
+/** What `desiredPresets` reads about one watch attached to a child. */
+export type PresetSource =
+  | { kind: 'run'; runId: string; lastToken: string | null }
+  | { kind: 'workItem'; key: string; currentRunId: string | null; lastToken: string | null; workItemId?: string | null; questions?: boolean }
+
+/**
+ * The presets a child should hold for its watches (AC-6, G-24): one `run.position` per watched run (seeded with its last
+ * token), one `work-item.position` per watched work item, and a `run.position` for each work item's current run that
+ * no run watch already holds, so that run's capture and local hooks ride the shared child (DEV-172, AC-14). That
+ * extra preset follows the work item's run switches: the next set simply names the new run (unsubscribe old, preset new).
+ */
+export function desiredPresets(watches: readonly PresetSource[]): PresetSpec[] {
+  const out: PresetSpec[] = []
+  const ids = new Set<string>()
+  const add = (spec: PresetSpec): void => {
+    if (ids.has(spec.id)) return
+    ids.add(spec.id)
+    out.push(spec)
+  }
+  for (const w of watches) {
+    if (w.kind === 'run' && isRunId(w.runId)) add({ id: presetIdOf(w), preset: RUN_POSITION, target: w.runId.toLowerCase(), since: w.lastToken })
+  }
+  for (const w of watches) {
+    if (w.kind === 'workItem' && isWorkItemKey(w.key)) add({ id: presetIdOf(w), preset: WORK_ITEM_POSITION, target: w.key.toLowerCase(), since: w.lastToken })
+  }
+  for (const w of watches) {
+    if (w.kind === 'workItem' && isRunId(w.currentRunId)) {
+      const runId = w.currentRunId.toLowerCase()
+      add({ id: presetIdOf({ kind: 'run', runId }), preset: RUN_POSITION, target: runId, since: null })
+    }
+  }
+  return out
+}
+
+/** One generic subscription the shared child holds (the CLI's `subscribe` op, in the presets file's `subscriptions`):
+ * ids, entity type names and GUIDs only (CC-4). */
+export type SubscriptionEntry =
+  | { id: string; kind: 'referential'; entityType: string; propertyName: string; propertyValue: string }
+  | { id: string; kind: 'instance'; entityType: string; externalId: string }
+
+/** The question key of a work item: every `SdlcQuestion` change whose `WorkItemId` is the item (DEV-176 AC-1). */
+export function questionsSubId(workItemId: string): string {
+  return `q:${workItemId.toLowerCase()}`
+}
+
+/** The lifecycle key of a work item: changes of the `SdlcWorkItem` row itself (its deletion above all, AC-7). */
+export function lifecycleSubId(workItemId: string): string {
+  return `wil:${workItemId.toLowerCase()}`
+}
+
+/**
+ * The generic subscriptions a child should hold (DEV-176 phase 4): for each watched work item whose ExternalId is known
+ * (its first position line names it), its question key when the CLI can read the question list (`questions`), and its
+ * lifecycle key. A work item watched twice (by slug and by id) has one pair.
+ */
+export function desiredSubscriptions(watches: readonly PresetSource[]): SubscriptionEntry[] {
+  const out: SubscriptionEntry[] = []
+  const ids = new Set<string>()
+  for (const w of watches) {
+    if (w.kind !== 'workItem' || !isRunId(w.workItemId)) continue
+    const id = w.workItemId.toLowerCase()
+    if (ids.has(id)) continue
+    ids.add(id)
+    if (w.questions) out.push({ id: questionsSubId(id), kind: 'referential', entityType: 'SdlcQuestion', propertyName: 'WorkItemId', propertyValue: id })
+    out.push({ id: lifecycleSubId(id), kind: 'instance', entityType: 'SdlcWorkItem', externalId: id })
+  }
+  return out
+}
+
+/** The presets file the CLI reads (`devorch events --presets-file`): the whole set, or `closed` to end the child. */
+export function presetsFileText(specs: readonly PresetSpec[], closed: boolean = false, subscriptions: readonly SubscriptionEntry[] = []): string {
+  return JSON.stringify({
+    v: 1,
+    closed,
+    presets: closed ? [] : specs.map((s) => ({ id: s.id, preset: s.preset, target: s.target, ...(s.since ? { since: s.since } : {}) })),
+    ...(subscriptions.length > 0 && !closed ? { subscriptions } : {}),
+  })
+}
+
+/** What makes a new presets file worth writing: the ids, kinds and targets (and each subscription). A new `since` alone
+ * is not (the CLI only seeds a new preset with it), so a position line never causes a write. */
+export function presetsSignature(specs: readonly PresetSpec[], subscriptions: readonly SubscriptionEntry[] = []): string {
+  return [...specs.map((s) => `${s.id}|${s.preset}|${s.target}`), ...subscriptions.map((s) => JSON.stringify(s))].join('\n')
+}
+
+// ---- lost watches and why (DEV-176 AC-10, DEV-188) ------------------------------------------------------------------
+
+/**
+ * Why a watch ended: `user` (unwatch), `finished` (its run reached a terminal), `archived`, `not-found` (the work item
+ * or run is gone), `refused` (the hub or the server refused the subscription), `rejoin-failed` (refused when rejoined
+ * after a reconnect), `child-exit` (its child ended and nothing restored it). DEV-176 phase 4 adds the auto-watch
+ * lifecycle: `deleted` (the work item row was deleted), `run-done` (an auto-watched item's current run is DONE),
+ * `session-end` (an auto-watch ends with the session).
+ */
+export const UNWATCH_REASONS = ['user', 'finished', 'archived', 'not-found', 'refused', 'rejoin-failed', 'child-exit', 'deleted', 'run-done', 'session-end'] as const
+export type UnwatchReason = (typeof UNWATCH_REASONS)[number]
+
+/** The reasons that are a loss the session did not ask for: the status line reports these (AC-10). */
+export const LOST_REASONS: readonly UnwatchReason[] = ['refused', 'rejoin-failed', 'child-exit', 'not-found']
+
+/** One ended watch as the mod remembers it in `$.state` (ids, a slug and an enum only, CC-4). */
+export interface UnwatchedEntry {
+  kind: WatchKind
+  /** The run id of a run watch, or the work item's key. */
+  id: string
+  slug: string | null
+  reason: UnwatchReason
+  at: number
+}
+
+export const MAX_UNWATCHED = 16
+
+/** Remember an ended watch: newest first, one entry per watch, at most MAX_UNWATCHED. */
+export function recordUnwatched(list: readonly UnwatchedEntry[], entry: UnwatchedEntry): UnwatchedEntry[] {
+  const id = entry.id.toLowerCase()
+  return [{ ...entry, id }, ...list.filter((e) => !(e.kind === entry.kind && e.id === id))].slice(0, MAX_UNWATCHED)
+}
+
+/** Forget an ended watch when it is armed again. */
+export function forgetUnwatched(list: readonly UnwatchedEntry[], kind: WatchKind, id: string): UnwatchedEntry[] {
+  const want = id.toLowerCase()
+  return list.filter((e) => !(e.kind === kind && e.id === want))
+}
+
+/** The ended watches read back from `$.state` (`watched.unwatched`): malformed entries dropped, capped. */
+export function restoreUnwatched(value: unknown): UnwatchedEntry[] {
+  const raw = (value as { unwatched?: unknown } | null | undefined)?.unwatched
+  if (!Array.isArray(raw)) return []
+  const out: UnwatchedEntry[] = []
+  for (const e of raw as Record<string, unknown>[]) {
+    if (!e || typeof e !== 'object') continue
+    if (e.kind !== 'run' && e.kind !== 'workItem') continue
+    if (e.kind === 'run' ? !isRunId(e.id) : !isWorkItemKey(e.id)) continue
+    if (!(UNWATCH_REASONS as readonly unknown[]).includes(e.reason)) continue
+    out.push({
+      kind: e.kind, id: (e.id as string).toLowerCase(), slug: isSlug(e.slug) ? e.slug : null,
+      reason: e.reason as UnwatchReason, at: typeof e.at === 'number' ? e.at : 0,
+    })
+    if (out.length >= MAX_UNWATCHED) break
+  }
+  return out
+}
+
+/** Why the run is not watched, if the mod remembers it ending. */
+export function unwatchedBecause(list: readonly UnwatchedEntry[], runId: string): UnwatchReason | null {
+  const id = runId.toLowerCase()
+  return list.find((e) => e.kind === 'run' && e.id === id)?.reason ?? null
+}
+
+/** The companion's reply to `claimed` / `handback` for a run it does not watch (DEV-188): it names why the watch
+ * ended, when the mod remembers, instead of a bare "not watched", so the step skill re-arms with a reason. */
+export function notWatchedReply(list: readonly UnwatchedEntry[], runId: string): { ok: false; reason: string; unwatchedBecause: UnwatchReason | null } {
+  return { ok: false, reason: 'run not watched', unwatchedBecause: unwatchedBecause(list, runId) }
+}
+
+/** How long the status line reports a lost watch. */
+export const LOST_HINT_MS = 30 * 60_000
+
+/**
+ * The status line's report of the newest watch lost within LOST_HINT_MS (AC-10): `watch lost: <slug> (<reason>)`, or
+ * `a run` when no slug is known. Never an id (AC-15) and never server text (CC-4). Null when nothing was lost.
+ */
+export function lostWatchHint(list: readonly UnwatchedEntry[], now: number): string | null {
+  const lost = list.find((e) => LOST_REASONS.includes(e.reason) && now - e.at < LOST_HINT_MS)
+  if (!lost) return null
+  return `watch lost: ${lost.slug ?? (lost.kind === 'run' ? 'a run' : 'a work item')} (${lost.reason}) · /devorch-watch`
+}
+
+/** The toast for a watch the mod lost (AC-10): its slug (or `The run`) and the reason, never an id or server text. A
+ * work item or run that is gone reads as the not-found toast of a work-item watch. */
+export function lostToastText(slug: SlugState, reason: UnwatchReason): string {
+  const name = slug.kind === 'ok' ? slug.slug : 'The run'
+  if (reason === 'not-found') return workItemToastText(name, 'not-found')
+  return `${name}: the watch was lost (${reason}); /devorch-watch re-arms it`
+}
+
+/** The server prefix of this plugin's own DevOrch MCP server: its tools resolve `apiBase` from the same settings files
+ * as the mod, so a run they open lives on the mod's base URL. Another DevOrch server's backend is unknown here. */
+export const PLUGIN_MCP_PREFIX = 'mcp__plugin_devorch_api__'
+
+/**
+ * The plugin MCP tools whose success means this session is working on a work item (DEV-176 AC-7, TQ-11): opening a run
+ * (`start_run`, `start_sdlc_for_issue`) or driving one (`get_next_instruction`). A session that calls them directly,
+ * without the skills, is auto-watched the same as one the skills attach.
+ */
+export const AUTO_WATCH_TOOLS = ['start_run', 'start_sdlc_for_issue', 'get_next_instruction'].map((t) => PLUGIN_MCP_PREFIX + t)
+
+/**
+ * The work item a successful auto-watch tool call names, or null. `start_run` names it in its `slug` argument and
+ * answers with the new run (`external_id`); `start_sdlc_for_issue` answers `workItemSlug`; `get_next_instruction`
+ * answers `inputs.workItemSlug` while the run has work. Reads ids and slugs only; anything unparsable is null.
+ */
+export function workItemOfToolCall(tool: string, input: Readonly<Record<string, unknown>>, resultText: unknown): string | null {
+  if (typeof resultText !== 'string') return null
+  let result: unknown
+  try {
+    result = JSON.parse(resultText)
+  } catch {
+    return null
+  }
+  if (!result || typeof result !== 'object') return null
+  const r = result as Record<string, unknown>
+  const key = (v: unknown) => (isSlug(v) ? v : null)
+  switch (tool) {
+    case PLUGIN_MCP_PREFIX + 'start_run':
+      return isRunId(r.external_id) ? key(input.slug) : null
+    case PLUGIN_MCP_PREFIX + 'start_sdlc_for_issue':
+      return key(r.workItemSlug)
+    case PLUGIN_MCP_PREFIX + 'get_next_instruction': {
+      const inputs = r.inputs as Record<string, unknown> | null | undefined
+      return inputs && typeof inputs === 'object' ? key(inputs.workItemSlug) : null
+    }
+    default:
+      return null
+  }
+}
+
+/** A tool call does not re-watch a work item the person unwatched in this session: their unwatch stands. */
+export function unwatchedByUser(list: readonly UnwatchedEntry[], slug: string): boolean {
+  const s = slug.toLowerCase()
+  return list.some((e) => e.kind === 'workItem' && e.reason === 'user' && (e.id.toLowerCase() === s || e.slug?.toLowerCase() === s))
+}
+
+/** Failed presets writes in a row before the session is told (AC-10): one failure is usually a transient sharing
+ * violation on Windows that the first retry clears. */
+export const PRESETS_REPORT_AFTER = 3
+
+/** The wait before retrying a failed presets write: 250 ms doubling per failure, capped at 30 s, so a write that keeps
+ * failing is retried for as long as the child lives without busy-looping. */
+export function presetsRetryDelayMs(failures: number): number {
+  const n = Math.max(1, Math.floor(failures))
+  return Math.min(30_000, 250 * 2 ** Math.min(n - 1, 10))
+}
+
+/** The toast when a base URL's presets file keeps failing to write, and when a write lands again: the base URL only,
+ * never a path or an error text (the file lives in the plugin's data folder). */
+export function presetsWriteToastText(baseUrl: string, state: 'failing' | 'restored'): string {
+  return state === 'failing'
+    ? `devorch: watch changes for ${baseUrl} are not reaching the events child yet; retrying`
+    : `devorch: watch changes for ${baseUrl} are flowing again`
 }

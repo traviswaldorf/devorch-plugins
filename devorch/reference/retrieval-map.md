@@ -45,7 +45,7 @@ Acceptance criteria (AC-n), their scenarios (G-n) and test cases (TC-n) with sta
 
 | MCP tool | CLI | Returns |
 |---|---|---|
-| `get_work_item_traceability` | `devorch tool call get_work_item_traceability --arg slug=<slug>` | Everything a work item has defined and concluded across all its runs: questions (BQ-n/TQ-n with status, resolution, needs_person, concluded_by agent\|person, raised and concluding run, history), acceptance_criteria (AC-n with derived status, reviews, nested G-n scenarios and covered_by test cases), test_cases (TC-n with covers, derived status and results newest first), issues (I-n with status, severity and legacy_key, the F-n / D-n an issue replaced), and decisions. |
+| `get_work_item_traceability` | `devorch tool call get_work_item_traceability --arg slug=<slug>` | Everything a work item has defined and concluded across all its runs: questions (BQ-n/TQ-n with status, resolution, needs_person, concluded_by agent\|person, raised and concluding run, history), acceptance_criteria (AC-n with derived status, authored_by Agent\|Person (an agent pass never rewrites a Person criterion), reviews, nested G-n scenarios and covered_by test cases), test_cases (TC-n with covers, derived status and results newest first), issues (I-n with status, severity and legacy_key, the F-n / D-n an issue replaced), and decisions. |
 
 ### Questions
 
@@ -54,7 +54,7 @@ Business and technical questions (BQ-n, TQ-n) with status and resolution.
 | MCP tool | CLI | Returns |
 |---|---|---|
 | `get_context_for_instruction` | `devorch run context <runId>`<br>`devorch tool call get_context_for_instruction --arg runId=<runId>` | The pre-assembled context bundle for an SDLC run's current instruction — work intent, upstream-output summaries (capped, no full doc bodies), prior decisions (as constraints), open questions, and current blockers. |
-| `get_work_item_traceability` | `devorch tool call get_work_item_traceability --arg slug=<slug>` | Everything a work item has defined and concluded across all its runs: questions (BQ-n/TQ-n with status, resolution, needs_person, concluded_by agent\|person, raised and concluding run, history), acceptance_criteria (AC-n with derived status, reviews, nested G-n scenarios and covered_by test cases), test_cases (TC-n with covers, derived status and results newest first), issues (I-n with status, severity and legacy_key, the F-n / D-n an issue replaced), and decisions. |
+| `get_work_item_traceability` | `devorch tool call get_work_item_traceability --arg slug=<slug>` | Everything a work item has defined and concluded across all its runs: questions (BQ-n/TQ-n with status, resolution, needs_person, concluded_by agent\|person, raised and concluding run, history), acceptance_criteria (AC-n with derived status, authored_by Agent\|Person (an agent pass never rewrites a Person criterion), reviews, nested G-n scenarios and covered_by test cases), test_cases (TC-n with covers, derived status and results newest first), issues (I-n with status, severity and legacy_key, the F-n / D-n an issue replaced), and decisions. |
 
 ### Blockers
 
@@ -73,7 +73,7 @@ Recorded decisions (DEC-n) with the selected option and rationale.
 | MCP tool | CLI | Returns |
 |---|---|---|
 | `get_context_for_instruction` | `devorch run context <runId>`<br>`devorch tool call get_context_for_instruction --arg runId=<runId>` | The pre-assembled context bundle for an SDLC run's current instruction — work intent, upstream-output summaries (capped, no full doc bodies), prior decisions (as constraints), open questions, and current blockers. |
-| `get_work_item_traceability` | `devorch tool call get_work_item_traceability --arg slug=<slug>` | Everything a work item has defined and concluded across all its runs: questions (BQ-n/TQ-n with status, resolution, needs_person, concluded_by agent\|person, raised and concluding run, history), acceptance_criteria (AC-n with derived status, reviews, nested G-n scenarios and covered_by test cases), test_cases (TC-n with covers, derived status and results newest first), issues (I-n with status, severity and legacy_key, the F-n / D-n an issue replaced), and decisions. |
+| `get_work_item_traceability` | `devorch tool call get_work_item_traceability --arg slug=<slug>` | Everything a work item has defined and concluded across all its runs: questions (BQ-n/TQ-n with status, resolution, needs_person, concluded_by agent\|person, raised and concluding run, history), acceptance_criteria (AC-n with derived status, authored_by Agent\|Person (an agent pass never rewrites a Person criterion), reviews, nested G-n scenarios and covered_by test cases), test_cases (TC-n with covers, derived status and results newest first), issues (I-n with status, severity and legacy_key, the F-n / D-n an issue replaced), and decisions. |
 
 ### History
 
@@ -89,7 +89,7 @@ Everything a work item defined and concluded across its runs, by key.
 
 | MCP tool | CLI | Returns |
 |---|---|---|
-| `get_work_item_traceability` | `devorch tool call get_work_item_traceability --arg slug=<slug>` | Everything a work item has defined and concluded across all its runs: questions (BQ-n/TQ-n with status, resolution, needs_person, concluded_by agent\|person, raised and concluding run, history), acceptance_criteria (AC-n with derived status, reviews, nested G-n scenarios and covered_by test cases), test_cases (TC-n with covers, derived status and results newest first), issues (I-n with status, severity and legacy_key, the F-n / D-n an issue replaced), and decisions. |
+| `get_work_item_traceability` | `devorch tool call get_work_item_traceability --arg slug=<slug>` | Everything a work item has defined and concluded across all its runs: questions (BQ-n/TQ-n with status, resolution, needs_person, concluded_by agent\|person, raised and concluding run, history), acceptance_criteria (AC-n with derived status, authored_by Agent\|Person (an agent pass never rewrites a Person criterion), reviews, nested G-n scenarios and covered_by test cases), test_cases (TC-n with covers, derived status and results newest first), issues (I-n with status, severity and legacy_key, the F-n / D-n an issue replaced), and decisions. |
 
 ### Sessions
 
