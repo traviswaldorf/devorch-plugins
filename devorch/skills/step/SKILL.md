@@ -116,6 +116,14 @@ hand-back starts **finish**.
    and don't blame driverId for an opaque failure.
    ```
 
+   **Model and effort.** When the envelope's `spec.model` is set, pass it as the Agent call's `model`; when its
+   `spec.effort` is set, pass it as the Agent call's `effort`. Leave out each one that is absent or blank, so the
+   worker keeps today's inheritance (the session's model and effort). Pass the values as the envelope gives them;
+   don't map, upgrade or guess them. If the Agent tool refuses the launch because of one of these values (for
+   example, a model or effort it doesn't offer), relaunch once without the refused value and print one status line
+   naming it, such as `implement/phases: effort xhigh refused by the Agent tool, launched without it`. A refusal for
+   any other reason is not this fallback.
+
    The platform is the only record of a step's outputs. A machine that also wants local copies turns on
    `sdlc.localDocs`; the devorch MCP server then adds a note to the worker's step tools, so this thread never reads or
    passes the setting. To fetch a run's or work item's data from the platform, the worker (or a person
