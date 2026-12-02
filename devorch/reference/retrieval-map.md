@@ -18,7 +18,7 @@ A work item's runs: externalId (the runId other tools take), number, status and 
 
 | MCP tool | CLI | Returns |
 |---|---|---|
-| `list_runs` | `devorch work-item runs <slug>`<br>`devorch tool call list_runs --arg slug=<slug>` | A work item's runs from its slug, newest first: each {externalId (the runId other run tools take), runNumber, status, mode, fromStage, untilStage, gatesMode, passBudget, implPassBudget, maxBackEdges, workflowKey, startedAt, endedAt, isCurrent, workflowRevision, endReason, endSource}. isCurrent marks the work item's current run. |
+| `list_runs` | `devorch work-item runs <slug>`<br>`devorch tool call list_runs --arg slug=<slug>` | A work item's runs from its slug, newest first: each {externalId (the runId other run tools take), runNumber, status, mode, fromStage, untilStage, gatesMode, passBudget, implPassBudget, maxBackEdges, workflowKey, startedAt, endedAt, isCurrent, workflowRevision, endReason, endSource, workflowSelectionReason, workflowSelectionDetail}. workflowSelectionReason says which source chose the workflow (explicit, override, rule, org_default, system_default). isCurrent marks the work item's current run. |
 
 ### Artifacts
 
