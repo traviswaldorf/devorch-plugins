@@ -90,8 +90,10 @@ hand-back starts **finish**.
    | `WAIT` | Print the `reason` and open blockers from `get_run_position`. Under `push`, end the turn: the mod wakes the session when the run can move. Under `poll`, schedule a wakeup after `retryAfterSeconds` (else `wake.fallbackWakeupSeconds`). |
    | `CONTINUE` | If the companion tool exists, call it with `{action: "claimed", runId, instructionId}` (the envelope's `instructionId`), then go to 3. The claim tells the mod this lease is the session's own, so answering a blocker raised on it wakes the session. |
 
-   The answer to a blocker can be given from here with `/devorch-answer <slug> <ref> <answer>` (mod) or
-   `devorch blocker answer <slug> <ref> --text ...` (CLI); never answer it yourself.
+   The answer to a blocker can be given from here with `/devorch-answer <slug> <ref> <answer> [-- <note>]` (mod) or
+   `devorch blocker answer <slug> <ref> --text ... [--note ...]` (CLI); never answer it yourself. A multiple-choice
+   blocker (a phase sign-off takes `approve` or `stop`) accepts only one of its option values as the answer; any
+   detail goes in the note, which the server stores and hands to the phase. Anything else is refused with the options.
 
    Re-fetching an instruction that was dispatched but never applied returns the same `instructionId`, so resuming
    after a crash is safe.

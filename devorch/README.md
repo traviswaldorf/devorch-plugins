@@ -145,6 +145,9 @@ waiting on a human. Two mechanisms, and exactly one owns the wake at a time:
 - **push** (realtime): the mod watches the run and submits `/devorch:step <runId>` within seconds of
   it becoming actionable. `sdlc-drive` runs the step skill **once, with no `/loop`**, and the step skill schedules no
   wakeups. After a worker hands back, the step skill goes straight on to the next instruction in the same turn.
+  A `WAIT` on an engine question (`reasonCode` `phase_signoff_required` or `phases_invalid`) whose blocker is not
+  raised yet also wakes the session once: its next-instruction fetch raises the blocker (after an answer the engine
+  can't use, the next ask), so there is always an open blocker to answer.
 - **poll** (timed): `sdlc-drive` runs `/loop /devorch:step <runId>` and the step skill keeps its own
   `ScheduleWakeup`s: `retryAfterSeconds` on a `WAIT`, and a safety-net wakeup while a worker runs.
 

@@ -139,7 +139,8 @@ companion mod (push, realtime) or `/loop` with `ScheduleWakeup` (poll, timed). D
 The mode is the `wake.mode` setting (`auto` by default: push while the companion is healthy, else poll), resolved by
 the CLI from the DevOrch settings files, the plugin's `wakeMode` option and `DEVORCH_WAKE_MODE`; see the plugin
 README's "Wake modes". Blockers can be answered from the
-session with `/devorch-answer <slug> <ref> <answer>` (mod) or `devorch blocker answer <slug> <ref> --text ...`;
+session with `/devorch-answer <slug> <ref> <answer> [-- <note>]` (mod) or `devorch blocker answer <slug> <ref> --text ... [--note ...]`
+(a multiple-choice blocker takes exactly an option value, detail goes in the note);
 headless `devorch run supervise` parks a WAIT on the server and resumes on its own.
 
 > **Billing:** Interactive runs on your already-logged-in subscription — **no key-strip** (you launched

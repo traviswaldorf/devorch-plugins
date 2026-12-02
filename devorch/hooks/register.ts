@@ -3,13 +3,13 @@ import type { EngineInterface, Register, Timer } from 'claude-code'
 
 import {
   EXIT, EventDispatcher, LineSplitter, SETTLE_MS, afterHealthyChild, cliSupports, clearsPendingWake, decideWake,
-  parseAnswerArgs, parseEnvelope, positionOf, wakeCommand, type LadderState, type PlatformEventEnvelope,
+  answerFailureText, parseAnswerArgs, parseEnvelope, positionOf, wakeCommand, type LadderState, type PlatformEventEnvelope,
 } from './core.ts'
 import {
   HEAL_MS, LOG_MAX_BYTES, NO_CLAIM, WAKE_EXPIRY_MS, afterClaimed, afterHandback, afterPoll, afterPositionLine,
   afterWakeClaimed, afterWakeExpired, afterWakeSubmitted, afterWatchExit, clearsPendingOnTurnStart, isFreeUpdateRespawn,
   isInstructionId,
-  answerStdinArgv, canWatch, configGetArgv, dedupe, handBackWake, health, isBaseUrl, logLine, modWakes, nextSettings,
+  BLOCKER_ANSWER_NOTE_FEATURE, answerStdin, answerStdinArgv, canWatch, configGetArgv, dedupe, handBackWake, health, isBaseUrl, logLine, modWakes, nextSettings,
   parseConfigView, parseUnwatchArgs, parseWatchArgs, pollTimeoutMs, resolveExe, respawnDelayMs, restoreWatched, runStatus,
   SETTINGS_DEBOUNCE_MS, SETTINGS_POLL_MS, settingsHint, settingsSignature, terminalAction, tokenOf, UNRESOLVED,
   updateHint, versionArgv, waitArgv, wakePolicy, watchArgv, type ClaimState, type Settings, type WakeHealth,
@@ -1566,10 +1566,13 @@ export const register: Register = (on, options) => {
 
     // ---- /devorch-answer: the answer goes on stdin, never in argv, and is never echoed (CC-4) ------------------
 
-    async function answer(slug: string, blockerRef: string, text: string): Promise<string> {
+    async function answer(slug: string, blockerRef: string, text: string, note: string | null = null): Promise<string> {
       if (!cli.exe) await handshake()
       const exe = cli.exe
       if (!exe) return `devorch CLI unavailable: ${cli.reason}`
+      if (note !== null && !cli.features.includes(BLOCKER_ANSWER_NOTE_FEATURE))
+        return `Not sent: this devorch CLI can't send a note (no ${BLOCKER_ANSWER_NOTE_FEATURE}); update it, or answer without " -- <note>"`
+      const input = answerStdin(text, note)
       // One watched base URL when every watched run shares it; otherwise the configured default.
       const bases = new Set([...runs.values()].map((r) => r.entry.baseUrl))
       let baseUrl: string
@@ -1580,13 +1583,16 @@ export const register: Register = (on, options) => {
       }
       let argv: string[]
       try {
-        argv = answerStdinArgv(exe, slug, blockerRef, baseUrl)
+        argv = answerStdinArgv(exe, slug, blockerRef, baseUrl, input.body)
       } catch (error) {
         return `Not sent: ${error instanceof Error ? error.message : 'invalid arguments'}`
       }
       try {
-        const r = await $.process.run(argv, { stdin: text, timeoutMs: 30_000 })
-        return r.exitCode === 0 ? `answered ${blockerRef}` : `devorch blocker answer failed (exit ${r.exitCode})`
+        const r = await $.process.run(argv, { stdin: input.stdin, timeoutMs: 30_000 })
+        // A refusal says why (an answer outside a multiple-choice blocker's options lists them): never "answered".
+        return r.exitCode === 0
+          ? `answered ${blockerRef}${note === null ? '' : ' (with a note)'}`
+          : `Not answered: ${answerFailureText(r.exitCode, (r as { stderr?: string }).stderr)}`
       } catch {
         return 'devorch blocker answer could not run'
       }
@@ -1748,7 +1754,7 @@ export const register: Register = (on, options) => {
         })],
         ['/devorch-watch', () => $.command.register({ name: 'devorch-watch', description: 'Watch a DevOrch work item (slug or id: follows its runs; a run id watches one run). No argument: list watches.', argumentHint: '[work item] [baseUrl]', immediate: true })],
         ['/devorch-unwatch', () => $.command.register({ name: 'devorch-unwatch', description: 'Stop watching a DevOrch work item or run.', argumentHint: '<slug|id|runId|all>', immediate: true })],
-        ['/devorch-answer', () => $.command.register({ name: 'devorch-answer', description: 'Answer an open DevOrch blocker.', argumentHint: '<slug> <ref> <answer...>', immediate: true })],
+        ['/devorch-answer', () => $.command.register({ name: 'devorch-answer', description: 'Answer an open DevOrch blocker.', argumentHint: '<slug> <ref> <answer...> [-- <note...>]', immediate: true })],
         ['/devorch-status', () => $.command.register({ name: 'devorch-status', description: 'Show or set the DevOrch status view: the step timer and the debug strip.', argumentHint: '[timer|debug] [on|off]', immediate: true })],
       ]
       let pending = registrations
@@ -2046,8 +2052,8 @@ export const register: Register = (on, options) => {
 
   on('command.run', { command: 'devorch-answer' }, async ($, e) => {
     const parsed = parseAnswerArgs(e.args)
-    if (!parsed) return { text: 'usage: /devorch-answer <slug> <ref> <answer...>' }
+    if (!parsed) return { text: 'usage: /devorch-answer <slug> <ref> <answer...> [-- <note...>]' }
     if (!ops) return { text: 'DevOrch companion not started' }
-    return { text: await ops.answer(parsed.slug, parsed.blockerRef, parsed.answer) }
+    return { text: await ops.answer(parsed.slug, parsed.blockerRef, parsed.answer, parsed.note) }
   })
 }

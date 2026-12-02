@@ -34,7 +34,8 @@ export const CLI_OPTIONS = {
   events: ['--base-url', '--presets-file', '--surface', '--capture'],
   // DEV-176 phase 4: the text-free question list behind the question toasts.
   'work-item questions': ['--json', '--base-url'],
-  'blocker answer': ['--stdin', '--json', '--base-url'],
+  // --stdin-body ({text, note} on stdin) needs the CLI's blocker-answer-note feature.
+  'blocker answer': ['--stdin', '--stdin-body', '--json', '--base-url'],
   // DEV-168 AC-19: the handshake passes the settings layers too, so version reports the transport the child uses.
   version: ['--json', '--settings-from', '--plugin-option'],
   'config get': ['--json', '--settings-from', '--plugin-option'],
@@ -119,10 +120,18 @@ export function withBaseUrl(argv: readonly string[], baseUrl: string): string[] 
  * argv. Replaces design-L0's temp file: `$.fs` has no delete, so a temp file would leave the answer on disk. The
  * slug and ref are validated by `core.answerArgv` (no leading '-', so neither can be read as an option).
  */
-export function answerStdinArgv(exe: string, slug: string, blockerRef: string, baseUrl: string): string[] {
+export function answerStdinArgv(exe: string, slug: string, blockerRef: string, baseUrl: string, body = false): string[] {
   if (!isBaseUrl(baseUrl)) throw new Error('invalid base URL')
   const validated = answerArgv(exe, slug, blockerRef, 'stdin')
-  return [...validated.slice(0, 5), '--stdin', '--json', '--base-url', baseUrl]
+  return [...validated.slice(0, 5), body ? '--stdin-body' : '--stdin', '--json', '--base-url', baseUrl]
+}
+
+/** The CLI feature that adds `blocker answer --stdin-body` ({text, note} on stdin) and `--note`. */
+export const BLOCKER_ANSWER_NOTE_FEATURE = 'blocker-answer-note'
+
+/** The stdin of `/devorch-answer`: the bare answer, or `{text, note}` JSON when a note rides it (`--stdin-body`). */
+export function answerStdin(text: string, note: string | null): { body: boolean; stdin: string } {
+  return note === null ? { body: false, stdin: text } : { body: true, stdin: JSON.stringify({ text, note }) }
 }
 
 /**

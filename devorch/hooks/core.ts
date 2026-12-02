@@ -279,8 +279,10 @@ export interface WakeInputs {
 }
 
 /** Why a wake fires: `free` (a CONTINUE nobody leases), `own-lease` (a CONTINUE leased for the instruction this
- * session claimed, back from a blocker), `terminal` (a DONE/ABORT the driver must see to finish). */
-export type WakeWhy = 'free' | 'own-lease' | 'terminal'
+ * session claimed, back from a blocker), `terminal` (a DONE/ABORT the driver must see to finish), `engine-question`
+ * (a WAIT on an engine question, a phase sign-off or an unusable plan, whose blocker the driver's fetch raises: the
+ * first ask, or the next one after an answer the engine could not use). */
+export type WakeWhy = 'free' | 'own-lease' | 'terminal' | 'engine-question'
 
 export type WakeDecision =
   | { wake: true; runId: string; why: WakeWhy }
@@ -318,7 +320,22 @@ function wakeWhy(p: RunPositionData, ownClaim: string | null): WakeWhy | { wake:
     return isOwnLease(p, ownClaim) ? 'own-lease' : { wake: false, reason: 'instruction already leased' }
   }
   if (p.control === 'DONE' || p.control === 'ABORT') return 'terminal'
+  if (isUnraisedEngineQuestion(p)) return 'engine-question'
   return { wake: false, reason: `run is ${p.control}` }
+}
+
+/** The WAIT reason codes of an engine question (the server raises its blocker on the driver's next fetch). */
+export const ENGINE_QUESTION_REASONS: ReadonlySet<string> = new Set(['phase_signoff_required', 'phases_invalid'])
+
+/**
+ * A WAIT on an engine question whose blocker is not open yet: nobody can answer it until a driver fetch raises it, so
+ * the session is woken to fetch once (the same-token guard stops a repeat). With the blocker open, the run waits on a
+ * person and nothing wakes.
+ */
+export function isUnraisedEngineQuestion(p: RunPositionData): boolean {
+  return p.control === 'WAIT' && !p.leaseHeld && typeof p.reasonCode === 'string'
+    && ENGINE_QUESTION_REASONS.has(p.reasonCode)
+    && (!Array.isArray(p.openBlockers) || p.openBlockers.length === 0)
 }
 
 /** A leased CONTINUE for the instruction this session claimed (ids compare case-insensitively). */
@@ -357,13 +374,31 @@ export function answerArgv(devorch: string, slug: string, blockerRef: string, an
   return [devorch, 'blocker', 'answer', slug, blockerRef, '--file', answerFile, '--json']
 }
 
-/** Parse `/devorch-answer <slug> <ref> <answer...>`. */
-export function parseAnswerArgs(args: string): { slug: string; blockerRef: string; answer: string } | null {
+/** The separator between the answer and its optional note: `/devorch-answer <slug> <ref> approve -- <note>`. */
+export const ANSWER_NOTE_SEPARATOR = ' -- '
+
+/**
+ * Parse `/devorch-answer <slug> <ref> <answer...> [-- <note...>]`. The first ` -- ` splits the answer (for a
+ * multiple-choice blocker, one option value such as `approve`) from a free-text note stored beside it.
+ */
+export function parseAnswerArgs(args: string): { slug: string; blockerRef: string; answer: string; note: string | null } | null {
   const match = /^\s*(\S+)\s+(\S+)\s+([\s\S]+)$/.exec(args)
   if (!match) return null
   const [, slug = '', blockerRef = '', rest = ''] = match
-  const answer = rest.trim()
-  return answer.length > 0 ? { slug, blockerRef, answer } : null
+  const cut = (' ' + rest).indexOf(ANSWER_NOTE_SEPARATOR)
+  const answerPart = cut < 0 ? rest : (' ' + rest).slice(0, cut)
+  const notePart = cut < 0 ? '' : (' ' + rest).slice(cut + ANSWER_NOTE_SEPARATOR.length)
+  const answer = answerPart.trim()
+  const note = notePart.trim()
+  return answer.length > 0 ? { slug, blockerRef, answer, note: note.length > 0 ? note : null } : null
+}
+
+/** What `/devorch-answer` prints when `devorch blocker answer` failed: the CLI's own message (which names the options
+ * a multiple-choice blocker takes), one line, capped; never the answer itself (the CLI does not echo it). */
+export function answerFailureText(exitCode: number, stderr: string | null | undefined): string {
+  const line = (stderr ?? '').split(/\r?\n/).map((l) => l.trim()).find((l) => l.length > 0)
+  if (!line) return `devorch blocker answer failed (exit ${exitCode})`
+  return line.length > 400 ? `${line.slice(0, 399)}…` : line
 }
 
 /**
