@@ -81,8 +81,7 @@ hand-back starts **finish**.
    another fallback wakeup (`wake.fallbackWakeupSeconds`); under `push`, schedule nothing. End the turn.
 2. Call `get_next_instruction(runId, driverId)` and branch on `control`. `driverId` is this session's id
    (`$CLAUDE_CODE_SESSION_ID`); use the same value on `apply_instruction_result`, because the instruction is leased
-   to it. Pass the **bare** id: the envelope's `lease.holder` reads `driver:<id>` because the server adds that prefix
-   itself, so sending the prefixed form back becomes `driver:driver:<id>` and every lease-checked call is a 409. If
+   to it. The server reads the bare id and the envelope's `lease.holder` form (`driver:<id>`) as the same holder. If
    the tool doesn't offer `driverId`, omit it on both calls:
 
    | `control` | Action |
@@ -111,7 +110,7 @@ hand-back starts **finish**.
    runId: <runId>
    instructionId: <instructionId>
    worktree: <absolute path | none>
-   driverId: <this session's bare id, never the "driver:"-prefixed lease holder>
+   driverId: <this session's id ($CLAUDE_CODE_SESSION_ID)>
    Do this step's work and any code changes, store its outputs on the platform with put_step_output, then return
    the result JSON. Parse slot JSON locally before put_step_output; if a store call fails, report its exact text,
    and don't blame driverId for an opaque failure.

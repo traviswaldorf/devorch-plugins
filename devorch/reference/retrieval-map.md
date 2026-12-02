@@ -102,13 +102,14 @@ The Claude Code sessions that worked a work item's steps, and their stored trans
 
 ### Instruction
 
-The current instruction of a run: its envelope, context bundle and assembled step prompt.
+The current instruction of a run (its envelope, context bundle and assembled step prompt) and the instructions it dispatched.
 
 | MCP tool | CLI | Returns |
 |---|---|---|
 | `get_context_for_instruction` | `devorch run context <runId>`<br>`devorch tool call get_context_for_instruction --arg runId=<runId>` | The pre-assembled context bundle for an SDLC run's current instruction — work intent, upstream-output summaries (capped, no full doc bodies), prior decisions (as constraints), open questions, and current blockers. |
 | `get_instruction` | `devorch tool call get_instruction --arg runId=<runId>` | Re-read the current Instruction envelope for the SDLC run you're working on — the same {control, kind, node, spec, inputs, outputContract} the driver delivered in your prompt, recomputed read-only with NO side effects. |
 | `get_step_prompt` | `devorch tool call get_step_prompt --arg runId=<runId> --arg instructionId=<instructionId>` | The full prompt for one execute_step instruction of an SDLC run, assembled by the server: preamble, stage and step guidance, the step's inputs, each output slot's contract guidance, the postconditions the server will check, and the execute_step.result.v2 result instructions. runId is the run's externalId; instructionId is the envelope's instructionId. |
+| `list_run_instructions` | `devorch tool call list_run_instructions --arg runId=<runId>` | The instructions dispatched for an SDLC run: one row per instruction envelope the run handed a driver, in dispatch order (oldest first). stage is a stage key (e.g. plan); step is a step key (e.g. phases) or stage/step; kind is execute_step\|evaluate\|record_backedge, matched loosely (executeStep is execute_step); limit defaults to 500, at most 2000. |
 
 ### Progress
 
@@ -125,7 +126,7 @@ The gate checks the server evaluated when steps were dispatched or applied.
 
 | MCP tool | CLI | Returns |
 |---|---|---|
-| `list_run_evaluations` | `devorch tool call list_run_evaluations --arg runId=<runId>` | The gate evaluations recorded for an SDLC run: one row per gate check the server evaluated when a step was dispatched (pre) or its result applied (post), oldest first. step is a step key (e.g. synthesis) or stage/step; outcome is pass\|fail\|pending\|error; phase is pre\|post. |
+| `list_run_evaluations` | `devorch tool call list_run_evaluations --arg runId=<runId>` | The gate evaluations recorded for an SDLC run: one row per gate check the server evaluated when a step was dispatched (pre) or its result applied (post), oldest first. step is a step key (e.g. synthesis) or stage/step; outcome is pass\|fail\|pending\|error\|skipped (skipped = the check could not run, e.g. a git body has no shape to check); phase is pre\|post. |
 
 ### Contracts
 
@@ -218,6 +219,7 @@ API health and the signed-in identity.
 | `list_project_steps` | progress |
 | `list_projects` | work-items |
 | `list_run_evaluations` | evaluations |
+| `list_run_instructions` | instruction |
 | `list_runs` | runs |
 | `list_step_outputs` | artifacts |
 | `list_work_item_artifacts` | artifacts |

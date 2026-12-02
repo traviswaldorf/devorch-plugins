@@ -112,9 +112,13 @@ Example bodies (each is accepted for its kind; pinned by the backend's golden co
 - **When a store call fails, report its exact text**, in `outputs.gaps` or the blocker. Don't paraphrase it.
 - **An opaque failure is not a `driverId` problem.** Don't change or drop `driverId` to work around an error you
   can't read; a lease problem comes back as a typed problem that says so.
-- **Use the `driverId` your prompt gives you, as given (the bare session id).** Never copy the envelope's
-  `lease.holder` (`driver:<id>`): the server adds the `driver:` prefix itself, so the prefixed form is a lease
-  conflict (409 `instruction_lease_conflict`) on every store call.
+- **Use the `driverId` your prompt gives you on every store call.** The server reads the bare session id and the
+  envelope's `lease.holder` form (`driver:<id>`) as the same lease holder; a malformed id is a 400
+  `validation_failed` that names the accepted forms.
+- **A `git` slot** (such as `code`) takes `{format: "git", content: {repository, branch?, baseSha?, headSha,
+  commits?, summary?}}`, the member names its contract guidance shows. `{repo, base?, head}` is an accepted alias;
+  don't mix the two spellings in one body. Its contract check reads `skipped`, because a commit can't be
+  shape-checked; that is not a failure.
 - A `malformed_request` result names the parser `detail`, `line` and `byte_position`. **Positions are 0-based**
   (`position_base: 0`), as in the detail text: line 0 is the first line. Fix the body and retry.
 - An `internal_error` result is a server fault, not your mistake. Retry once; if it persists, put its `trace_id`
