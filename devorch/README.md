@@ -238,7 +238,8 @@ For editor completion, write the schema beside the file with `devorch config sch
 because the schema has no public URL yet.
 
 Commands in the project file's `hooks` and its `env` block run only after you approve them once
-(`devorch config approve`). An approval covers the exact content: any edit asks again. Approvals are kept per
+(`devorch config approve`; it asks for confirmation, so from Claude Code's `!` prefix or any shell without a terminal
+run `devorch config approve --yes`). An approval covers the exact content: any edit asks again. Approvals are kept per
 repository, so slot 0 and every git worktree of the same repository share them while the file is identical; a worktree
 whose project file differs is asked again, and a headless worker there runs no project hooks until someone approves.
 
