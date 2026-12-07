@@ -30,9 +30,13 @@ import {
 } from './supervision.ts'
 import {
   INITIAL_BAND, bandReducer, parseEventsLine, type BandState, type LossReason,
-  INITIAL_QUESTIONS, QUESTIONS_DEBOUNCE_MS, decideAnswerWake, lifecycleUnwatch, parseQuestionsRead, questionToastText,
+  INITIAL_QUESTIONS, QUESTIONS_DEBOUNCE_MS, decideWorkItemWake, lifecycleUnwatch, parseQuestionsRead,
   questionsAfterRead, questionsRebaseline, sessionEndUnwatches, subscriptionOf, type QuestionsState,
 } from './reducers.ts'
+import {
+  announceTerminal, baselineOf, mergeWake, positionInputOf, reactionStep, seedSince,
+  type ReactionInput, type ReactionState, type WakeRequest,
+} from './reactions.ts'
 import { NO_WORK_ITEM_REPLY, composeStatus, finishedToastText, timerWanted, type ComposeInput, type SlugState, type ViewToggles } from './status-compose.ts'
 import { bandRow, isVsCodeSurface, statusLineText } from './band-model.ts'
 import { registerBand } from './band.tsx'
@@ -55,9 +59,12 @@ const bandAtom = atom({ plugin: 'devorch', key: 'band' }, null)
  * Invariants (design-L0 Domain Integrity Constraints):
  * - only `wakeCommand(...)` reaches `$.command.run`: the plugin's step skill (`devorch:step`) with a run id, or
  *   `--work-item` and a work item id, that the mod validated (CC-4, DEV-176 AC-16);
- * - an answered question on a watched work item toasts `<slug>: <ref> answered` and, with `watch.wakeOnAnswer`, wakes
- *   the session (DEV-176 AC-1); the question list is read through `devorch work-item questions`, which prints refs and
- *   statuses only (AC-8);
+ * - a watched work item reacts through the reaction table (`reactions.ts`, DEV-283): its run reaching Done, Failed or
+ *   Cancelled, the item being cancelled, a new blocker on its run, its run waiting on a person at a gate and an answered
+ *   question each toast from the slug, refs, enums and fixed phrases; an answered question wakes with
+ *   `watch.wakeOnAnswer`, and the run, cancel and gate rows wake with `watch.wakeOnRun` (default on), always through
+ *   `submitItemWake` and wakeCommand; the question list is read through `devorch work-item questions`, which prints refs
+ *   and statuses only (AC-8);
  * - a work item the session starts on is watched with origin `auto` (`watch.autoWatch`) and unwatched when it is
  *   deleted, archived, its current run is DONE with no turn running, or the session ends (AC-7);
  * - no blocker or question text in the status line, toasts, tool results, command replies or the log (CC-4, D19);
@@ -68,7 +75,8 @@ const bandAtom = atom({ plugin: 'devorch', key: 'band' }, null)
  *   event (AC-4);
  * - a watch that ends records why (`unwatched` in `$.state`), so a lost watch is reported, never silent (DEV-188);
  * - a work-item watch (DEV-168) runs one long-lived `devorch work-item watch` child, follows run switches through one
- *   `onRunSwitch`, never wakes the session on a position (TQ-3; an answered question can) and names only the slug in replies, toasts and the band (AC-7);
+ *   `onRunSwitch`, never submits a command from its position path itself (TQ-3: the reaction table asks, and
+ *   `evaluateItemWake` decides under the wake guards) and names only the slug in replies, toasts and the band (AC-7);
  * - the mod reaches the server only through the CLI's argv and stdout: no HTTP call, no token.
  *
  * Spike-conditional branches (design-L0): this file implements the DEFAULT branch of each row (no console flash on
@@ -132,16 +140,23 @@ type Run = {
   /** A question read is in flight; `questionsAgain` asks for one more when it ends. */
   questionsReading: boolean
   questionsAgain: boolean
-  /** An answered question wants a wake (re-evaluated when the session is idle); `answerPending`: one was submitted and
-   * no turn has consumed it yet. `answerRunId`: the current run the last read named (the run form of the wake). */
-  answerWanted: boolean
-  answerPending: boolean
-  answerRunId: string | null
+  /** The reaction table's state for a work-item watch (DEV-283): null until its first line, which is then recorded
+   * silently (a new watch, a mod restart); kept across a resync and a respawn. In memory only. */
+  reactions: ReactionState | null
+  /** A reaction row asked for a wake (re-evaluated when the session is idle); `itemWakePending`: one was submitted and
+   * no turn has consumed it yet. `readRunId`: the current run the last question read named (the run form of an
+   * answered-question wake). */
+  wakeWanted: WakeRequest | null
+  itemWakePending: boolean
+  readRunId: string | null
 }
 
-/** The fields every new watch starts with for the phase-4 features. */
-function questionFields(): Pick<Run, 'questions' | 'questionsTimer' | 'questionsReading' | 'questionsAgain' | 'answerWanted' | 'answerPending' | 'answerRunId'> {
-  return { questions: INITIAL_QUESTIONS, questionsTimer: null, questionsReading: false, questionsAgain: false, answerWanted: false, answerPending: false, answerRunId: null }
+/** The fields every new watch starts with for the work-item features (questions, reactions, item wakes). */
+function itemFields(): Pick<Run, 'questions' | 'questionsTimer' | 'questionsReading' | 'questionsAgain' | 'reactions' | 'wakeWanted' | 'itemWakePending' | 'readRunId'> {
+  return {
+    questions: INITIAL_QUESTIONS, questionsTimer: null, questionsReading: false, questionsAgain: false,
+    reactions: null, wakeWanted: null, itemWakePending: false, readRunId: null,
+  }
 }
 
 /** Who armed a watch (`manual` for anything saved before DEV-176 phase 4). */
@@ -248,6 +263,9 @@ export const register: Register = (on, options) => {
   let handshakeRttMs: number | null = null
   /** The band's right-edge new-version notice (`updateNotice`), refreshed from the install root's files. */
   let updateNoticeText: string | null = null
+  /** Run ids a run watch announced as finished (finishRun, its one writer), newest last, at most MAX_ANNOUNCED: a work
+   * item's terminal line arriving after that watch ended is the run watch's, not a second toast (DEC-3). */
+  let announcedTerminals: string[] = []
   /** Diagnostics for the status action: the last wake decision and how far the last submit got. */
   const diag: { decision?: { at: number; wake: boolean; reason?: string; why?: string }; submit?: { at: number; stage: string } } = {}
 
@@ -278,6 +296,9 @@ export const register: Register = (on, options) => {
         wakeMode: settings.wakeMode,
         fallbackWakeupSeconds: settings.fallbackWakeupSeconds,
         longPollSeconds: settings.longPollSeconds,
+        // The two wake switches of a watched work item's reactions (DEV-283, DEC-2).
+        wakeOnAnswer: settings.wakeOnAnswer,
+        wakeOnRun: settings.wakeOnRun,
         // Where each value came from, as `devorch config get --show-origin` names it.
         origins: settings.resolved || settings.apiBase ? settings.origins : 'unresolved',
         root: settings.root,
@@ -420,7 +441,7 @@ export const register: Register = (on, options) => {
     }
 
     function checkHandBack(run: Run): void {
-      if (run.entry.kind !== 'run') return // a work-item position never wakes (TQ-3); answers wake via evaluateAnswer
+      if (run.entry.kind !== 'run') return // a work-item watch wakes only through evaluateItemWake (TQ-3)
       const runId = run.entry.runId
       const nowHealthy = healthOf(run).healthy
       if (nowHealthy) {
@@ -458,11 +479,51 @@ export const register: Register = (on, options) => {
       for (const run of [...runs.values()]) {
         evaluate(run)
         if (run.entry.kind !== 'workItem') continue
-        evaluateAnswer(run)
+        evaluateItemWake(run)
       }
     }
 
-    // ---- answered questions: toast and wake (DEV-176 phase 4, AC-1) ----------------------------------------------
+    // ---- a watched work item's reactions (DEV-283): the table decides, this applies ------------------------------
+
+    /** The run ids this session watches as runs (their own watch toasts and wakes for them). */
+    function watchedRunIds(): Set<string> {
+      const ids = new Set<string>()
+      for (const r of runs.values()) if (r.entry.kind === 'run' && !r.stopped) ids.add(r.entry.runId)
+      return ids
+    }
+
+    /**
+     * One input through the reaction table of a work-item watch: a position line (`line`) or the refs a question read
+     * found answered (`answered`). It steps the watch's reaction state, shows the table's toasts, logs row ids only and
+     * hands a wake request to evaluateItemWake. It runs after the band redraw and the hook dispatch, and a fault in it
+     * is logged with a fixed reason, never thrown into the line path (the band and the hooks keep working).
+     */
+    function applyReactions(run: Run, feed: { line: PlatformEventEnvelope } | { answered: readonly string[] }): void {
+      try {
+        if (run.stopped || run.entry.kind !== 'workItem') return
+        const input: ReactionInput | null = 'line' in feed
+          ? positionInputOf(feed.line)
+          : { source: 'questions', slug: itemSlug(run), answered: feed.answered }
+        if (!input) return
+        const env = {
+          wakeOnRun: settings.wakeOnRun, wakeOnAnswer: settings.wakeOnAnswer,
+          watchedRuns: watchedRunIds(), announcedTerminals: new Set(announcedTerminals),
+        }
+        const step = reactionStep(run, input, env)
+        run.reactions = step.watch.reactions
+        const r = step.result
+        for (const entry of r.log) log(run.key, 'reaction', entry.change ? { why: `${entry.why} ${entry.change}` } : {})
+        for (const text of r.toasts) $.ui.toast(text)
+        if (r.wake) {
+          run.wakeWanted = mergeWake(run.wakeWanted, r.wake)
+          evaluateItemWake(run)
+        }
+      } catch {
+        log(run.key, 'reaction-failed')
+      }
+    }
+
+    // ---- answered questions: read, then the reaction table (DEV-176 phase 4, AC-1; DEV-283 AC-3) ---------------
 
     function canReadQuestions(): boolean {
       return cli.ok && cli.features.includes(WORK_ITEM_QUESTIONS_FEATURE)
@@ -504,12 +565,11 @@ export const register: Register = (on, options) => {
       if (read) {
         const r = questionsAfterRead(run.questions, read)
         run.questions = r.state
-        run.answerRunId = read.currentRunId
+        run.readRunId = read.currentRunId
         if (r.answered.length > 0) {
-          $.ui.toast(questionToastText(itemSlug(run), r.answered))
           log(run.key, 'answered', { why: r.answered.join(',') })
-          run.answerWanted = true
-          evaluateAnswer(run)
+          // The answered-toast and answered-wake rows show `<slug>: <ref> answered` and ask for the wake (AC-3).
+          applyReactions(run, { answered: r.answered })
         }
       }
       if (run.questionsAgain) {
@@ -518,62 +578,75 @@ export const register: Register = (on, options) => {
       }
     }
 
-    /** Wake the session for an answered question when the policy allows it now; a turn or the settle window defers it
-     * (turn.complete re-evaluates), anything else drops it (the toast already showed the answer). */
-    function evaluateAnswer(run: Run): void {
-      if (!run.answerWanted || run.stopped) return
-      const decision = decideAnswerWake({
-        wakeOnAnswer: settings.wakeOnAnswer,
+    /**
+     * Wake the session for a work item when a reaction row asked for it (an answered question under
+     * `watch.wakeOnAnswer`; a finished run, a cancel or a gate under `watch.wakeOnRun`) and the guards allow it now: a
+     * turn or the settle window defers it (turn.complete re-evaluates), anything else drops it (the toast already
+     * showed the change). Requests of one watch coalesce into one; the work-item form wins (DEC-3).
+     */
+    function evaluateItemWake(run: Run): void {
+      const want = run.wakeWanted
+      if (!want || run.stopped) return
+      const currentRunId = want.form === 'run-if-current' ? run.readRunId : run.currentRunId
+      const decision = decideWorkItemWake({
+        form: want.form,
         modWakes: modWakes(settings.wakeMode),
         stopHookArmed,
         turnRunning,
         idleForMs: idleForMs(),
-        wakePending: run.answerPending,
+        wakePending: run.itemWakePending,
         workItemId: run.workItemId,
-        currentRunId: run.answerRunId,
-        runWatched: run.answerRunId !== null && runs.has(run.answerRunId),
+        currentRunId,
+        runWatched: currentRunId !== null && runs.has(currentRunId),
       })
-      diag.decision = { at: now(), wake: decision.wake, ...(decision.wake ? { why: 'answer' } : { reason: decision.reason }) }
+      diag.decision = { at: now(), wake: decision.wake, ...(decision.wake ? { why: want.why } : { reason: decision.reason }) }
       if (decision.wake) {
-        run.answerWanted = false
-        run.answerPending = true
+        run.wakeWanted = null
+        run.itemWakePending = true
         const command = decision.command
-        $.clock.after(0, () => void submitAnswer(run, command))
+        $.clock.after(0, () => void submitItemWake(run, command, want))
         $.clock.after(WAKE_EXPIRY_MS, () => {
-          run.answerPending = false
+          run.itemWakePending = false
         })
       } else if (decision.retryInMs !== undefined) {
-        $.clock.after(decision.retryInMs, () => evaluateAnswer(run))
+        $.clock.after(decision.retryInMs, () => evaluateItemWake(run))
       } else if (!turnRunning) {
-        run.answerWanted = false
+        run.wakeWanted = null
       }
     }
 
-    async function submitAnswer(run: Run, command: { command: string; args: string }): Promise<void> {
-      // `diag.submit` records an answer wake as it does a position wake, so `status.lastSubmit` shows it.
-      diag.submit = { at: now(), stage: 'answer: entered' }
+    async function submitItemWake(run: Run, command: { command: string; args: string }, want: WakeRequest): Promise<void> {
+      // `diag.submit` records an item wake as it does a position wake, so `status.lastSubmit` shows it. The
+      // run-if-current form is the answer wake's (its texts are unchanged, DEV-283 AC-3).
+      const answer = want.form === 'run-if-current'
+      const why = want.why
+      const stage = answer ? 'answer' : 'item'
+      diag.submit = { at: now(), stage: `${stage}: entered` }
       stopHookArmed = await $.fs.exists(`${cwd}/${STOP_HOOK_MARKER}`).catch(() => false)
       if (stopHookArmed || run.stopped || turnRunning) {
-        diag.submit = { at: now(), stage: `answer: skipped: ${stopHookArmed ? 'stop hook armed' : run.stopped ? 'watch stopped' : 'turn running'}` }
-        run.answerPending = false
+        diag.submit = { at: now(), stage: `${stage}: skipped: ${stopHookArmed ? 'stop hook armed' : run.stopped ? 'watch stopped' : 'turn running'}` }
+        run.itemWakePending = false
         redraw()
         return
       }
-      log(run.key, 'answer-wake-submitted', { why: command.args.startsWith('--') ? 'work-item' : 'run' })
+      log(run.key, answer ? 'answer-wake-submitted' : 'item-wake-submitted', { why: `${why} ${command.args.startsWith('--') ? 'work-item' : 'run'}` })
       try {
-        diag.submit = { at: now(), stage: 'answer: command.run called' }
+        diag.submit = { at: now(), stage: `${stage}: command.run called` }
         await $.command.run(command)
-        diag.submit = { at: now(), stage: 'answer: command.run resolved' }
+        diag.submit = { at: now(), stage: `${stage}: command.run resolved` }
       } catch (err) {
-        diag.submit = { at: now(), stage: `answer: command.run rejected: ${String(err).slice(0, 200)}` }
-        run.answerPending = false
-        $.ui.toast('Could not wake the session for the answer; run /devorch:step yourself')
-        log(run.key, 'answer-wake-rejected')
+        diag.submit = { at: now(), stage: `${stage}: command.run rejected: ${String(err).slice(0, 200)}` }
+        run.itemWakePending = false
+        $.ui.toast(answer
+          ? 'Could not wake the session for the answer; run /devorch:step yourself'
+          : `Could not wake the session for ${itemSlug(run)}; run /devorch:step yourself`)
+        log(run.key, answer ? 'answer-wake-rejected' : 'item-wake-rejected')
       }
     }
 
     function evaluate(run: Run): void {
-      // A work-item position updates the band and toasts only; it never wakes the session (TQ-3, AC-14, G-22).
+      // A work-item position updates the band and feeds the reaction table; its wakes go through evaluateItemWake only
+      // (TQ-3, AC-14, G-22, DEV-283 AC-15).
       if (run.stopped || run.entry.kind !== 'run') return
       const runId = run.entry.runId
       const decision = decideWake({
@@ -708,9 +781,11 @@ export const register: Register = (on, options) => {
       if (run.viaEvents && isTerminal(envelope)) $.clock.after(0, () => void finishRun(run))
     }
 
-    /** The run ended: toast it and stop watching, as after a run watch child's exit 0. */
+    /** The run ended: toast it and stop watching, as after a run watch child's exit 0. The run id is announced first,
+     * so its work item's terminal line, whichever order it arrives in, is the run watch's and not a second toast. */
     async function finishRun(run: Run): Promise<void> {
       if (run.stopped) return
+      if (run.entry.kind === 'run') announcedTerminals = announceTerminal(announcedTerminals, run.entry.runId)
       $.ui.toast(finishedToastText(await settledSlug(run), run.latest ? positionOf(run.latest) : null))
       await unwatch(run.key, 'finished')
     }
@@ -718,10 +793,14 @@ export const register: Register = (on, options) => {
     /**
      * One line of a work-item watch (DEV-168): the pure reducer decides; this only applies it. The current run's
      * position feeds the band like a run watch's; a run going terminal is just a position (the watch keeps
-     * following the item); archived ends the watch with a slug toast. No wake, no claim, no run context.
+     * following the item); archived ends the watch with a slug toast. After the redraw and the hook dispatch the line
+     * feeds the reaction table (DEV-283), whose toasts and wake requests applyReactions applies; this path itself
+     * submits nothing, claims nothing and runs no run context.
      */
     async function onWorkItemEnvelope(run: Run, envelope: PlatformEventEnvelope): Promise<void> {
       if (run.entry.kind !== 'workItem') return
+      // A new or restarted watch records its first line silently, even one whose token it already holds (DEC-4).
+      if (run.reactions === null) run.reactions = baselineOf(run, envelope)
       const a = onWorkItemLine({ runId: run.currentRunId, lastToken: run.lastToken }, envelope)
       if (a.kind === 'skip') return
       run.lastToken = a.token
@@ -747,6 +826,7 @@ export const register: Register = (on, options) => {
       // work-item.position line, so a work-item watch looks to it exactly like a run watch.
       if (a.latest) await dispatcher.dispatch(a.latest)
       if (a.toast) $.ui.toast(a.toast)
+      applyReactions(run, { line: envelope })
       // A finished run keeps its item watched: the band shows it done, as a record of what this session worked on.
       if (a.unwatch) await unwatch(run.key, 'archived')
     }
@@ -789,9 +869,11 @@ export const register: Register = (on, options) => {
         let code: number | null = null
         try {
           // Agent telemetry capture (DEV-172) rides run watches only: a work-item watch has no session transcript of its own.
+          // A work-item watch is seeded with no token until it has reaction state, so its baseline line always comes;
+          // a respawn with state seeds its last token, so the child writes only what changed, which the table reports.
           const argv = run.entry.kind === 'run'
             ? watchArgv(exe, run.entry.runId, run.entry.baseUrl, run.lastToken, captureArg(cli.features, transcriptPath))
-            : workItemWatchArgv(exe, run.entry.key, run.entry.baseUrl, run.lastToken, settings.watchTransport)
+            : workItemWatchArgv(exe, run.entry.key, run.entry.baseUrl, seedSince(run, run.lastToken), settings.watchTransport)
           const child = $.process.spawn({ argv })
           run.child = child
           log(run.key, 'spawn', { rung: run.ladder.rung })
@@ -832,11 +914,9 @@ export const register: Register = (on, options) => {
           }
           setLadder(run, after.ladder)
         } else {
-          if (code === 0) {
-            $.ui.toast(finishedToastText(await settledSlug(run), run.latest ? positionOf(run.latest) : null))
-            await unwatch(run.key, 'finished')
-            return
-          }
+          // Through finishRun, so the run id is announced before the toast and its work item's terminal line is not a
+          // second toast or wake (as on the shared events child).
+          if (code === 0) return finishRun(run)
           setLadder(run, afterWatchExit(before, code, now()))
         }
         if (isFreeUpdateRespawn(before, run.ladder, code)) {
@@ -870,7 +950,7 @@ export const register: Register = (on, options) => {
         try {
           const argv = run.entry.kind === 'run'
             ? waitArgv(exe, run.entry.runId, run.entry.baseUrl, run.lastToken, settings.longPollSeconds)
-            : workItemWaitArgv(exe, run.entry.key, run.entry.baseUrl, run.lastToken, settings.longPollSeconds)
+            : workItemWaitArgv(exe, run.entry.key, run.entry.baseUrl, seedSince(run, run.lastToken), settings.longPollSeconds)
           const started = now()
           const r = await $.process.run(argv, { timeoutMs: pollTimeoutMs(settings.longPollSeconds) })
           run.lastRttMs = now() - started
@@ -922,7 +1002,9 @@ export const register: Register = (on, options) => {
     function presetSourceOf(r: Run): PresetSource {
       return r.entry.kind === 'run'
         ? { kind: 'run', runId: r.entry.runId, lastToken: r.lastToken }
-        : { kind: 'workItem', key: r.entry.key, currentRunId: r.currentRunId, lastToken: r.lastToken, workItemId: r.workItemId, questions: canReadQuestions() }
+        // A work-item preset is seeded with no token until the watch has reaction state, so the CLI writes the current
+        // line and the baseline always arrives (DEC-4: it writes a line only when the token moved from `since`).
+        : { kind: 'workItem', key: r.entry.key, currentRunId: r.currentRunId, lastToken: seedSince(r, r.lastToken), workItemId: r.workItemId, questions: canReadQuestions() }
     }
 
     /** Write the child's presets file when its set changed (`force`: always, before a spawn, so each preset is seeded
@@ -1148,7 +1230,8 @@ export const register: Register = (on, options) => {
       }
       if (a.kind === 'resync') {
         log('events', 'resync', { why: child.baseUrl })
-        // Every question key re-reads, silently: what changed while the child was away is a new baseline (G-26).
+        // Every question key re-reads, silently: what changed while the child was away is a new baseline (G-26). Each
+        // work-item watch keeps its reaction state, so a position that moved while the child was away is reported.
         for (const w of attachedRuns(child)) {
           if (w.entry.kind !== 'workItem' || !w.workItemId) continue
           w.questions = questionsRebaseline()
@@ -1302,7 +1385,7 @@ export const register: Register = (on, options) => {
         latest: null, lastToken, pendingWake: false, claim: NO_CLAIM, expiry: null, retry: null, child: null, stopped: false,
         reportedHealthy: false, handedBack: false, firstSignal: [], sawFirst: false, retryWatch: false,
         slug: { kind: 'pending' }, slugLookup: null, step: null, lastEventAt: null, lastRttMs: null, respawn: false,
-        viaEvents: false, ...questionFields(),
+        viaEvents: false, ...itemFields(),
       }
       runs.set(runId, run)
       unwatchedList = forgetUnwatched(unwatchedList, 'run', runId)
@@ -1353,7 +1436,7 @@ export const register: Register = (on, options) => {
         latest: null, lastToken, pendingWake: false, claim: NO_CLAIM, expiry: null, retry: null, child: null, stopped: false,
         reportedHealthy: false, handedBack: false, firstSignal: [], sawFirst: false, retryWatch: false,
         slug: { kind: 'ok', slug: shown }, slugLookup: null, step: null, lastEventAt: null, lastRttMs: null, respawn: false,
-        viaEvents: false, ...questionFields(),
+        viaEvents: false, ...itemFields(),
       }
       runs.set(run.key, run)
       unwatchedList = forgetUnwatched(unwatchedList, 'workItem', key)
@@ -1652,8 +1735,8 @@ export const register: Register = (on, options) => {
 
     function mainTurnStarted(): void {
       for (const run of runs.values()) {
-        // The woken step skill (or the person) is running: an answer wake is consumed too.
-        run.answerPending = false
+        // The woken step skill (or the person) is running: a work-item wake is consumed too.
+        run.itemWakePending = false
         if (!clearsPendingOnTurnStart(undefined, run.pendingWake)) continue
         run.pendingWake = false
         run.expiry?.cancel()
@@ -1723,8 +1806,11 @@ export const register: Register = (on, options) => {
           description:
             'The DevOrch companion mod: it watches the work items this session works on. watch {workItem, baseUrl?}: ' +
             'follow a work item (slug or id) across its runs (sdlc-drive calls it when it starts work on one); the band ' +
-            'shows its current run, and keeps it, shown done, after that run finishes; an answered question on it ' +
-            'toasts "<slug>: BQ-n answered" and, with watch.wakeOnAnswer, wakes the session. watch {runId, baseUrl?}: ' +
+            'shows its current run, and keeps it, shown done, after that run finishes. Changes on it toast with the ' +
+            'slug and refs only: "<slug>: BQ-n answered" (with watch.wakeOnAnswer it also wakes the session), ' +
+            '"<slug>: run <glyph> Complete|Failed|Cancelled", "<slug>: <ref> (<kind>) raised" and "<slug>: waiting on ' +
+            'approval|sign-off" (with watch.wakeOnRun the run and gate toasts also wake it with /devorch:step ' +
+            '--work-item <id>). watch {runId, baseUrl?}: ' +
             'arm the watch for a run this session drives, which owns that run\'s wakes (answers after the first event, ' +
             'at most 5 s, with the wake field); with watch.autoWatch it also watches the run\'s work item. status ' +
             '{runId?}: the wake policy in `wake` (effective "push": the companion wakes this session, run the step once ' +
@@ -1925,10 +2011,12 @@ export const register: Register = (on, options) => {
         return reply({ watching: false, reason: error instanceof Error ? error.message : 'watch failed' })
       }
       await ops.firstSignal(run)
-      // Ids, a slug, an enum and booleans only (CC-4). `wakes`: an answered question on it wakes the session (AC-1).
+      // Ids, a slug, an enum and booleans only (CC-4). `wakes`: an answered question on it wakes the session (AC-1);
+      // `wakesOnRun`: its run finishing, being cancelled or waiting at a gate wakes it too (DEV-283, watch.wakeOnRun).
       return reply({
         watching: runs.has(run.key), kind: 'workItem', workItem: run.entry.kind === 'workItem' ? run.entry.slug : null,
         origin: originOf(run), wakes: settings.wakeOnAnswer && modWakes(settings.wakeMode),
+        wakesOnRun: settings.wakeOnRun && modWakes(settings.wakeMode),
       })
     }
     if (input.action === 'watch') {

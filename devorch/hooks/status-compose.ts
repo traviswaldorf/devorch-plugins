@@ -104,14 +104,24 @@ function firstWord(s: unknown): string {
   return typeof s === 'string' ? (s.trim().split(/\s+/)[0] ?? '').toLowerCase() : ''
 }
 
+/** A terminal run status's word, or null for any other or unknown value: the one source of terminal words for the band and toasts. */
+export function terminalWordOf(runStatus: unknown): 'done' | 'failed' | 'cancelled' | null {
+  const status = firstWord(runStatus)
+  if (status === 'done') return 'done'
+  if (status === 'failed') return 'failed'
+  if (status === 'cancelled' || status === 'canceled') return 'cancelled'
+  return null
+}
+
 export function deriveState(p: RunPositionData | null): DerivedState {
   if (!p) return { state: 'pending', openCount: 0 } // row 9
   const status = firstWord(p.runStatus)
   const control = typeof p.control === 'string' ? p.control.toUpperCase() : ''
   const blockers = Array.isArray(p.openBlockers) ? p.openBlockers.length : 0
   if (status === 'done') return { state: 'done', openCount: 0 } // row 1
-  if (status === 'failed' || control === 'ABORT') return { state: 'failed', openCount: 0 } // row 2
+  // A cancelled run is reported with control ABORT, so the cancelled status is tested before the ABORT fallback.
   if (status === 'cancelled' || status === 'canceled') return { state: 'cancelled', openCount: 0 } // row 3
+  if (status === 'failed' || control === 'ABORT') return { state: 'failed', openCount: 0 } // row 2
   if (blockers > 0 || control === 'ESCALATE') return { state: 'blocked', openCount: blockers } // row 4
   if (control === 'DONE') return { state: 'done', openCount: 0 } // row 5
   if (control === 'CONTINUE' || (control === 'WAIT' && p.leaseHeld === true)) {

@@ -150,10 +150,12 @@ export interface QuestionsRead {
   questions: QuestionRef[]
 }
 
-const QUESTION_KEY = /^[A-Z]{1,4}-[0-9]{1,6}$/
+/** A ref a toast may show (`BQ-2`, `TQ-7`): the only shape of key a toast names (CC-4). */
+export const QUESTION_KEY = /^[A-Z]{1,4}-[0-9]{1,6}$/
 const STATUS = /^[A-Z_]{1,32}$/
-const SLUG = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/
-const GUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/
+/** A work item slug as a toast may show it. */
+export const SLUG = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/
+export const GUID =/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/
 
 /**
  * Parse `devorch work-item questions --json` stdout, keeping only values of a ref, enum, slug or GUID shape (the CLI
@@ -258,13 +260,38 @@ export type AnswerWakeDecision =
   | { wake: false; reason: string; retryInMs?: number }
 
 /**
+ * Which of wakeCommand's two forms a work-item wake asks for (DEV-283): `work-item` always wakes with
+ * `/devorch:step --work-item <workItemId>` (a terminal run, a cleared run, a gate waiting on a person: the skill reads
+ * the run's position and reports or steps); `run-if-current` wakes with the run form when the item has a current run,
+ * else the work-item form (an answered question, today's behaviour).
+ */
+export type WakeForm = 'work-item' | 'run-if-current'
+
+/** The guard inputs of a work-item wake: the answer wake's inputs without the policy flag, which is a row condition of
+ * the reaction table (reactions.ts), plus the form. */
+export interface WorkItemWakeInputs extends Omit<AnswerWakeInputs, 'wakeOnAnswer'> {
+  form: WakeForm
+}
+
+/**
  * Whether an answered question wakes the session, and with which of the two allow-listed commands: the run form when
- * the work item has a current run, else `--work-item <id>` (AC-16). Never during a turn or within the settle window
- * (CC-5), never while the Stop-hook host is armed (CC-6), never twice before a turn consumes the first, and never for a
- * run this session already watches as a run (that watch wakes on the position change the answer causes).
+ * the work item has a current run, else `--work-item <id>` (AC-16). `watch.wakeOnAnswer` off is toast only; every other
+ * guard is decideWorkItemWake's, in the same order.
  */
 export function decideAnswerWake(i: AnswerWakeInputs): AnswerWakeDecision {
   if (!i.wakeOnAnswer) return { wake: false, reason: 'watch.wakeOnAnswer is off: toast only' }
+  const { wakeOnAnswer: _policy, ...guards } = i
+  return decideWorkItemWake({ ...guards, form: 'run-if-current' })
+}
+
+/**
+ * Whether a work-item wake fires now, and with which of the two allow-listed commands. Never under `wakeMode: poll`,
+ * never while the Stop-hook host is armed (CC-6), never during a turn or within the settle window (CC-5, with
+ * `retryInMs`), never twice before a turn consumes the first, and never for a current run this session already watches
+ * as a run (that watch wakes on the position change itself). The command comes only from wakeCommand, whose GUID check
+ * makes a non-GUID id "no wake" (AC-8).
+ */
+export function decideWorkItemWake(i: WorkItemWakeInputs): AnswerWakeDecision {
   if (!i.modWakes) return { wake: false, reason: 'wakeMode poll: the skill owns the wake' }
   if (i.stopHookArmed) return { wake: false, reason: 'Stop-hook host armed' }
   if (i.turnRunning) return { wake: false, reason: 'turn running; re-evaluate when idle' }
@@ -272,7 +299,8 @@ export function decideAnswerWake(i: AnswerWakeInputs): AnswerWakeDecision {
   if (i.wakePending) return { wake: false, reason: 'a wake is already queued' }
   if (i.currentRunId && i.runWatched) return { wake: false, reason: 'the run watch owns the wake' }
   try {
-    return { wake: true, command: wakeCommand({ runId: i.currentRunId, workItemId: i.workItemId }) }
+    const runId = i.form === 'run-if-current' ? i.currentRunId : null
+    return { wake: true, command: wakeCommand({ runId, workItemId: i.workItemId }) }
   } catch {
     return { wake: false, reason: 'no valid id to wake with' }
   }

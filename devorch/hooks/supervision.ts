@@ -922,6 +922,7 @@ export const VIEW_KEYS = {
   updateChannel: 'update.channel',
   autoWatch: 'watch.autoWatch',
   wakeOnAnswer: 'watch.wakeOnAnswer',
+  wakeOnRun: 'watch.wakeOnRun',
   eventsEnabled: 'events.enabled',
 } as const
 
@@ -988,6 +989,10 @@ export interface Settings {
   /** `watch.wakeOnAnswer` (DEV-176, BQ-2): an answered question on a watched work item wakes the session (else it
    * only toasts). True when the view has no such key. */
   wakeOnAnswer: boolean
+  /** `watch.wakeOnRun` (DEV-283, DEC-2): a watched work item's run reaching Done, Failed or Cancelled, the item being
+   * cancelled, or its run waiting on a person at a gate wakes the session with `/devorch:step --work-item <id>` (else
+   * those only toast). True when the view has no such key. */
+  wakeOnRun: boolean
   /** `events.enabled` (DEV-176): hear changes through one shared `devorch events` child per base URL when the CLI
    * offers it; false keeps today's per-watch children. True when the view has no such key. */
   eventsEnabled: boolean
@@ -1006,7 +1011,7 @@ export interface Settings {
 /** Before the first resolve: nothing is known yet (the status reports `unresolved`; no watch starts without a base). */
 export const UNRESOLVED: Settings = {
   apiBase: null, wakeMode: 'auto', fallbackWakeupSeconds: FALLBACK_WAKEUP_DEFAULT, longPollSeconds: WAIT_SECONDS, watchTransport: null,
-  updateChannel: 'latest', autoWatch: true, wakeOnAnswer: true, eventsEnabled: true, origins: {}, root: null, files: [], warnings: [], errors: [], resolved: false,
+  updateChannel: 'latest', autoWatch: true, wakeOnAnswer: true, wakeOnRun: true, eventsEnabled: true, origins: {}, root: null, files: [], warnings: [], errors: [], resolved: false,
 }
 
 /** The view's values as the mod's settings. Values are validated defensively (the CLI already typed them). */
@@ -1031,6 +1036,7 @@ export function settingsFromView(view: ConfigView): Settings {
     updateChannel: (['latest', 'next'] as unknown[]).includes(get(VIEW_KEYS.updateChannel)?.value) ? (get(VIEW_KEYS.updateChannel)!.value as string) : 'latest',
     autoWatch: get(VIEW_KEYS.autoWatch)?.value !== false,
     wakeOnAnswer: get(VIEW_KEYS.wakeOnAnswer)?.value !== false,
+    wakeOnRun: get(VIEW_KEYS.wakeOnRun)?.value !== false,
     eventsEnabled: get(VIEW_KEYS.eventsEnabled)?.value !== false,
     origins,
     root: view.root ?? null,

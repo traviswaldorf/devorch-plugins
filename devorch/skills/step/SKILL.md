@@ -1,7 +1,7 @@
 ---
 name: step
 argument-hint: "<runId> [--expect workflow=<key>,from=<stage>,until=<stage>] | --work-item <workItemId>"
-description: Processes the next instruction of a DevOrch run by dispatching its work to a devorch:step-worker subagent, keeping the main thread as a thin orchestrator; the companion mod wakes it for the next one (push) or /loop does (poll). TRIGGERS - devorch step, next devorch step, step this run, loop devorch run. USE WHEN - driving a DevOrch SDLC run one instruction at a time with /devorch:step <runId>, woken by the companion mod or repeated with /loop /devorch:step <runId>; or woken with /devorch:step --work-item <workItemId> after a question on a watched work item was answered.
+description: Processes the next instruction of a DevOrch run by dispatching its work to a devorch:step-worker subagent, keeping the main thread as a thin orchestrator; the companion mod wakes it for the next one (push) or /loop does (poll). TRIGGERS - devorch step, next devorch step, step this run, loop devorch run. USE WHEN - driving a DevOrch SDLC run one instruction at a time with /devorch:step <runId>, woken by the companion mod or repeated with /loop /devorch:step <runId>; or woken with /devorch:step --work-item <workItemId> by a reaction on a watched work item (a question answered, its run finished or cancelled, a gate waiting on a person).
 allowed-tools: mcp__plugin_devorch_api__get_next_instruction, mcp__plugin_devorch_api__apply_instruction_result, mcp__plugin_devorch_api__get_run_position, mcp__plugin_devorch_api__raise_blocker, mcp__devorch__companion, Bash(uv run scripts/worktree_manage.py *), Bash(uv run scripts/app_run.py *), Bash(devorch work-item questions *), Bash(*devorch.exe work-item questions *), Bash(*/devorch work-item questions *)
 ---
 
@@ -22,19 +22,32 @@ server this session has (for example `mcp__devorch-local-mcp__<verb>`); never mi
 they may point at different backends. A `devorch` command you run yourself from Bash takes `--actor ai`, so it is
 recorded as the agent's; one you hand the user to run (such as `devorch blocker answer`) does not.
 
-## `--work-item <workItemId>`: an answered question on a watched work item
+## `--work-item <workItemId>`: a reaction on a watched work item
 
-The companion mod submits `/devorch:step --work-item <workItemId>` when a question on a work item this session
-watches is answered and the item has no run this session steps (the mod already showed `<slug>: BQ-n answered`).
-Handle that firing before anything else, and skip the rest of this skill unless it names a run:
+The companion mod submits `/devorch:step --work-item <workItemId>` when something happens on a work item this session
+watches and the item has no run this session steps: a question was answered, the item's run finished, failed or was
+cancelled, or a gate on its run is waiting on a person (the mod already showed a toast such as `<slug>: BQ-n answered`
+or `<slug>: run – Cancelled`). The wake doesn't say which; read it from the server. Handle that firing before anything
+else, and skip the rest of this skill unless it names a run to step:
 
 1. Run `<devorch> work-item questions <workItemId> --json --actor ai`, where `<devorch>` is the CLI the companion
    reports (`{action: "status"}` → `cli.path`), else `devorch` on PATH. It prints refs and statuses only, never question
    text: `{slug, workItemId, currentRunId, archived, questions: [{key, kind, status}]}`.
-2. If `currentRunId` is set, carry on as `/devorch:step <currentRunId>` from the **Wake** check below: the run can move.
-3. Otherwise print one line, `<slug>: <keys of RESOLVED questions> answered; no run to step`, and end the turn. Don't
-   start a run, don't schedule a wakeup and don't read the questions' text: the person decides what comes next (for
-   example `/devorch:sdlc-drive`, or `start_run`).
+2. If `currentRunId` is set, call `get_run_position(currentRunId)` and read `runStatus`:
+   - **`Done`, `Failed` or `Cancelled`** (or `Canceled`): print one line, `<slug>: run <word>; nothing to step`, where
+     `<word>` is the band's word (`Done` → `Complete`, `Failed` → `Failed`, `Cancelled` or `Canceled` → `Cancelled`),
+     and end the turn. A finished run has nothing to step: don't call `companion {action: "watch"}`, don't call
+     `get_next_instruction` and don't schedule a wakeup.
+   - **Any other status** (a live run, one waiting at a gate included): carry on as `/devorch:step <currentRunId>` from
+     the **Wake** check below: the run can move. A run waiting on a person at a gate then makes one
+     `get_next_instruction` fetch, which opens the gate task or raises the sign-off blocker, and the Launch table's
+     `WAIT` row reports it.
+   - If `get_run_position` fails, carry on as `/devorch:step <currentRunId>` too: the Launch table stops on `DONE` and
+     `ABORT`, so a finished run is never dispatched.
+3. Otherwise (no `currentRunId`) print one line, `<slug>: no run to step`, and end the turn. Only when some questions
+   are `RESOLVED`, name their keys: `<slug>: <keys of RESOLVED questions> answered; no run to step`; never print an
+   empty key list. Don't start a run, don't schedule a wakeup and don't read the questions' text: the person decides
+   what comes next (for example `/devorch:sdlc-drive`, or `start_run`).
 
 ## Wake: check it at the start of every firing
 

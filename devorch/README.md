@@ -165,10 +165,51 @@ re-arm. Replies, toasts and the band name the slug, never an id, and never carry
   (default on), wakes the session: `/devorch:step <runId>` for the item's current run, or `/devorch:step --work-item
   <id>` when it has none (the step skill then reports what was answered and leaves the next move to you). The first
   read after a (re)connect only records the statuses, so a restart never replays old answers.
-- **Its run's positions** drive the band. They wake the session only for the run the step skill drives, which it
+- **Its run's positions** drive the band, and changes in them toast through the reaction table below. Every line
+  redraws the band; the position wakes the session on its own only for the run the step skill drives, which it
   watches as a run (see Wake modes).
 - **When its run finishes** the item stays watched and the band shows it `✓ Complete`, so the session keeps a
   record of what it worked on. A new run on the item picks up where the band left off.
+
+**The reaction table.** What a watched item's changes do is a table of rows in `hooks/reactions.ts`, not code paths:
+each row names a source (the item's position line, or the answered refs of a question read), a change, its conditions
+and one action (`band`: the band shows it and nothing more, `toast`, `wake`, `ignore`). Rows are read in order, and a
+`band` or `ignore` row that matches ends the reading for that change. A change with no row only redraws the band.
+
+| Change | Toast | Wake |
+|---|---|---|
+| The item's current run reaches Done, Failed or Cancelled | `<slug>: run ✓ Complete`, `<slug>: run ✕ Failed`, `<slug>: run – Cancelled` | `/devorch:step --work-item <id>` with `watch.wakeOnRun` |
+| The item is cancelled (its current run is cleared, for example from a portal confirm link) | `<slug>: run – Cancelled` | as above |
+| A new blocker is open on its run | `<slug>: TQ-3 (technical_question) raised` (several: the first three, then `+<n> more`) | never |
+| Its run waits on a person at a gate | `<slug>: waiting on approval` or `<slug>: waiting on sign-off` | `/devorch:step --work-item <id>` with `watch.wakeOnRun` |
+| A question on it is answered | `<slug>: BQ-2 answered` | `/devorch:step <runId>` (or `--work-item <id>` with no run) with `watch.wakeOnAnswer` |
+
+- **A run this session also watches as a run** (the step skill's run, with `watch.autoWatch`): its finish and a cancel
+  toast and wake from the run watch only, so each shows once; a gate on it toasts but never wakes through the item.
+- **The gate toast** means the engine stopped for a person: a human approval (`human_approval_required`) or a phase
+  sign-off (`phase_signoff_required`, or an open `SO-…` sign-off blocker, which toasts as the gate and not as a
+  blocker). Answer it in the portal or with `/devorch:step`.
+- **Ids, refs and enums only.** A toast holds the slug, ref-shaped keys (`BQ-2`), kind and status enums and fixed
+  phrases, never question or blocker text. A blocker ref of another shape (an engine ref such as `PH-INVALID-r1`)
+  toasts its kind only, for example `<slug>: escalation blocker raised`.
+- **Nothing replays.** A new watch and a mod restart record the item's current state silently (the watch asks the CLI
+  for the current line). A reconnect, a resync or a restarted listener keeps what the watch knew, so the listener
+  writes a line only when the item moved while it was away, and that change toasts once like a live one. A new run on the item starts over silently, so a run
+  superseded by another never toasts as Cancelled; an archive shows only the archive toast.
+- **Coalescing.** The CLI writes at most one line per item every 250 ms, so a change that comes and goes inside that
+  window (a blocker raised and answered at once) may never toast. Wakes asked for by one line or one read coalesce
+  into one command, and the `--work-item` form wins. Every wake keeps the guards of the run watch's: never during a
+  turn or the settle window after it, never with the Stop-hook host armed, never under `wake.mode: poll`, never twice
+  before a turn takes the first.
+- **Two wake switches.** `watch.wakeOnAnswer` (on by default) keeps its meaning: it governs only the answered-question
+  wake. `watch.wakeOnRun` (on by default) governs the run, cancel and gate wakes; turn it off with
+  `devorch config set watch.wakeOnRun false` or `DEVORCH_WATCH_WAKE_ON_RUN=false` to have those only toast.
+- **What a run wake does.** Every run, cancel and gate wake uses the `--work-item <id>` form. For a run that is Done,
+  Failed or Cancelled the step skill prints `<slug>: run <word>; nothing to step` and stops; for an item left with no
+  run (a cancel) it prints `<slug>: no run to step`. A gate wake carries on as `/devorch:step <runId>`, so one
+  instruction fetch opens the approval task or raises the sign-off blocker. When another driver holds the run's
+  lease, that fetch answers `WAIT` (`lease_busy`): the server lease never lets two sessions dispatch the same step,
+  and this session prints the reason and ends the turn.
 - **When it ends.** Any watch ends when the item is archived or deleted, or with `/devorch-unwatch`. An automatic
   watch also ends with the session; `/devorch-watch <slug>` on it makes it yours, and a watch you made is restored
   when the session resumes. A watch the mod loses (a refused subscription, a failed rejoin, a child that will not restart) is
@@ -220,6 +261,7 @@ branch on:
 | `watch.transport` | `watchTransport` | `DEVORCH_WATCH_TRANSPORT` | `realtime` | How watches hear changes: `realtime` (the entity notification hub, through one shared `devorch events` process per backend) or `longpoll` (one `devorch work-item watch` / `run watch` process per watch). The mod runs its `version --json` handshake with the same settings layers, so the `watchTransport` it reports is the one the children use. |
 | `watch.autoWatch` | | `DEVORCH_WATCH_AUTO_WATCH` | `true` | Watch the work item this session starts working on (see Watching work items). It stays watched after its run finishes, and is dropped when it is archived or deleted, or when the session ends. |
 | `watch.wakeOnAnswer` | | `DEVORCH_WATCH_WAKE_ON_ANSWER` | `true` | An answered question on a watched work item wakes the session; off, it only toasts. |
+| `watch.wakeOnRun` | | `DEVORCH_WATCH_WAKE_ON_RUN` | `true` | A watched work item's run reaching Done, Failed or Cancelled, the item being cancelled, or its run waiting on a person at a gate wakes the session with `/devorch:step --work-item <id>`; off, these only toast. Answered questions follow `watch.wakeOnAnswer`. |
 | `events.enabled` | | `DEVORCH_EVENTS_ENABLED` | `true` | Carry every watch on one shared `devorch events` process per backend; `false` keeps one process per watch. |
 
 These are local DevOrch settings: they govern only this machine's tooling and the server never reads them, while
