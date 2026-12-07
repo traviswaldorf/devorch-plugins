@@ -876,15 +876,21 @@ export interface HealthInputs {
   wakeBroken: boolean
   /** The asked run's rung, or null for the overall answer. */
   rung: Rung | null
+  /** The asked run's view is stale: the server moved while its feed stayed silent (DEV-279 AC-2). */
+  feedStale?: boolean
 }
 
-/** healthy = handshake ok AND no Stop-hook host AND wake not broken AND (for a run) rung < 4. Any false hands the
- * wake to the skill's `ScheduleWakeup`. */
+/** The health reason of a run whose view is stale (DEV-279): wakePolicy turns it into poll (auto) or unavailable (push). */
+export const STALE_REASON = 'run view stale (server moved, feed silent)'
+
+/** healthy = handshake ok AND no Stop-hook host AND wake not broken AND (for a run) rung < 4 AND its view not stale.
+ * Any false hands the wake to the skill's `ScheduleWakeup`. */
 export function health(i: HealthInputs): { healthy: boolean; reason?: string } {
   if (!i.cliOk) return { healthy: false, reason: i.cliReason }
   if (i.stopHookArmed) return { healthy: false, reason: 'Stop-hook host armed' }
   if (i.wakeBroken) return { healthy: false, reason: 'wake mechanism broken' }
   if (i.rung === 4) return { healthy: false, reason: 'run offline (rung 4)' }
+  if (i.feedStale) return { healthy: false, reason: STALE_REASON }
   if (i.pollMode) return { healthy: false, reason: 'wakeMode poll: the skill owns the wake' }
   return { healthy: true }
 }
@@ -1117,10 +1123,44 @@ export interface RunView {
   ladder: LadderState
 }
 
-/** The per-run row of the tool's `status` (enums, ids and refs only), with the session's claim (C1). */
-export function runStatus(r: RunView & { baseUrl: string; pendingWake: boolean; claim?: ClaimState }): Record<string, unknown> {
+// ---- the run view's liveness (DEV-279) ---------------------------------------------------------------------------
+
+/** What a cross-check of the run view against the server concluded: the views agree, they differ, the answer raced a
+ * feed line (no conclusion), or the probe could not read the server. */
+export type PositionProbeOutcome = 'match' | 'mismatch' | 'inconclusive' | 'failed'
+
+/** A run's position-probe state: inert (never probed, never stale) until the probe exists. In memory only. */
+export interface PositionProbeState {
+  inFlight: boolean
+  outcome: PositionProbeOutcome | null
+  /** When the last probe settled (ms clock), null until one has. */
+  at: number | null
+  /** Consecutive conclusive mismatches. */
+  mismatches: number
+  stale: boolean
+  /** When the view was marked stale, null while it is not. */
+  staleSince: number | null
+  /** When the last conclusive mismatch settled, null before one (a respawn after it lets one more mismatch set stale). */
+  lastMismatchAt: number | null
+}
+
+export const NO_POSITION_PROBE: PositionProbeState = { inFlight: false, outcome: null, at: null, mismatches: 0, stale: false, staleSince: null, lastMismatchAt: null }
+
+/** The liveness half of a status row: ages from the injected clock, the probe's last word and the stale flag. */
+export interface RunLiveness {
+  now: number
+  /** When the last feed line (a child's or a poll's, before dedupe) arrived; null before the first. */
+  lastFeedLineAt: number | null
+  probe: PositionProbeState
+}
+
+/** The per-run row of the tool's `status` (enums, ids and refs only), with the session's claim (C1). The liveness
+ * fields (DEV-279) are additive: position, feedAgeMs, lastProbeAgeMs, probeOutcome and stale. */
+export function runStatus(r: RunView & { baseUrl: string; pendingWake: boolean; claim?: ClaimState; liveness?: RunLiveness }): Record<string, unknown> {
   const p = r.latest ? positionOf(r.latest) : null
   const claim = r.claim ?? NO_CLAIM
+  const live = r.liveness
+  const probe = live?.probe ?? NO_POSITION_PROBE
   return {
     runId: r.runId,
     baseUrl: r.baseUrl,
@@ -1134,6 +1174,11 @@ export function runStatus(r: RunView & { baseUrl: string; pendingWake: boolean; 
     instructionId: p?.instructionId ?? null,
     claimedInstructionId: claim.claimedInstructionId,
     submittedForToken: claim.submittedForToken,
+    position: p?.position ?? null,
+    feedAgeMs: live && live.lastFeedLineAt !== null ? Math.max(0, live.now - live.lastFeedLineAt) : null,
+    lastProbeAgeMs: live && probe.at !== null ? Math.max(0, live.now - probe.at) : null,
+    probeOutcome: probe.outcome,
+    stale: probe.stale,
   }
 }
 
@@ -1206,14 +1251,63 @@ export function restoreWatched(value: unknown): WatchEntry[] {
 
 export const LOG_MAX_BYTES = 1024 * 1024
 
-/** One log line: ids and timings only, never envelope data or answer text. */
-export function logLine(t: number, runId: string, event: string, extra: { token?: string | null; rung?: Rung; exitCode?: number | null; why?: string } = {}): string {
+/** One log line: ids and timings only, never envelope data or answer text. A `stderr` entry carries the shape of a
+ * child's diagnostic line (`stderrShape`): its preset id and exception type, each null when not recognised. */
+export function logLine(
+  t: number, runId: string, event: string,
+  extra: { token?: string | null; rung?: Rung; exitCode?: number | null; why?: string; shape?: StderrShape; rttMs?: number } = {},
+): string {
   const row: Record<string, unknown> = { t, runId, event }
   if (extra.token) row.token = extra.token
   if (extra.why) row.why = extra.why
   if (extra.rung !== undefined) row.rung = extra.rung
   if (extra.exitCode !== undefined) row.exitCode = extra.exitCode
+  if (extra.rttMs !== undefined) row.rttMs = extra.rttMs
+  if (extra.shape) {
+    row.preset = extra.shape.preset
+    row.type = extra.shape.type
+  }
   return JSON.stringify(row)
+}
+
+/** A child's stderr line reduced to what may be logged (D19): the preset it names and the exception type or failure
+ * kind, never any message text. */
+export interface StderrShape {
+  preset: string | null
+  type: string | null
+}
+
+const PRESET_ID = /^[A-Za-z0-9:._-]{1,80}$/
+const TYPE_NAME = /^[A-Za-z_][A-Za-z0-9_.]{0,79}$/
+const RUN_GUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/
+
+/**
+ * The shape of one stderr line of a `devorch events` or `devorch run watch` child (DEV-279 AC-1, TQ-1, TQ-11), so the
+ * next stall names its layer: a preset `stopped (<Type>: ...)` line names the CLI preset loop and the exception type;
+ * any other `events preset '<id>': ...` line names the preset only; an `events: hub ...` line names the hub; a `run
+ * watch: run events for <id> failed ...` line names the run's preset and the failed read. Unknown text is
+ * `{null, null}`. Only ids, CLR type names and fixed kinds come back; the message text never does.
+ */
+export function stderrShape(text: string): StderrShape {
+  const line = text.trim()
+  const preset = /^events preset '([^']*)': (.*)$/s.exec(line)
+  if (preset) {
+    const id = PRESET_ID.test(preset[1]) ? preset[1] : null
+    const stopped = /^stopped \(([^:()\s]+):/.exec(preset[2])
+    return { preset: id, type: stopped && TYPE_NAME.test(stopped[1]) ? stopped[1] : null }
+  }
+  if (/^events: hub unreachable\b/.test(line)) return { preset: null, type: 'hub-unreachable' }
+  if (/^events: hub connection closed\b/.test(line)) return { preset: null, type: 'hub-closed' }
+  if (/^events: joining a hub group failed\b/.test(line)) return { preset: null, type: 'hub-join-failed' }
+  const failed = /^run (?:watch|wait): run events for (\S+) failed\b/.exec(line)
+  if (failed) return { preset: RUN_GUID.test(failed[1]) ? `run:${failed[1].toLowerCase()}` : null, type: 'run-events-failed' }
+  // A line of no known shape (a CLI update notice, a .NET host message): logged as such, never its text.
+  return { preset: null, type: 'unrecognized' }
+}
+
+/** Every non-empty line of one stderr piece, shaped: one log entry per line. */
+export function stderrShapes(text: string): StderrShape[] {
+  return text.split(/\r?\n/).filter((l) => l.trim() !== '').map(stderrShape)
 }
 
 // ---- slash-command arguments ----------------------------------------------------------------------------------

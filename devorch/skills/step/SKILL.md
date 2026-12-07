@@ -55,7 +55,8 @@ Exactly one thing wakes this session for a run. Before anything else in a firing
 `/loop` tick or a worker's hand-back):
 
 1. If the companion tool `mcp__devorch__companion` exists, call it with `{action: "watch", runId}`.
-   Re-watching a watched run is cheap and answers at once. Add `baseUrl` only when this run lives on a different
+   Re-watching a watched run refreshes it: the mod reads the run's position from the server first (up to about 10 s)
+   and answers with `refreshed` (it read the server) and `run` (the run's status row). Add `baseUrl` only when this run lives on a different
    server from the resolved `apiBase` (`devorch config get apiBase --show-origin`), such as a worktree slot
    `http://localhost:8704`. Read **`wake.effective`** and `wake.fallbackWakeupSeconds` from the answer. Don't
    re-derive the policy from `healthy`.
@@ -100,8 +101,22 @@ hand-back starts **finish**.
    | `control` | Action |
    |---|---|
    | `DONE` / `ESCALATE` / `ABORT` | PushNotification with the outcome and `reason`. Under `/loop`, `ScheduleWakeup(stop: true)`. Never self-heal. |
-   | `WAIT` | Print the `reason` and open blockers from `get_run_position`. Under `push`, end the turn: the mod wakes the session when the run can move. Under `poll`, schedule a wakeup after `retryAfterSeconds` (else `wake.fallbackWakeupSeconds`). |
+   | `WAIT` | Print the `reason` and open blockers from `get_run_position`. Under `push`, run the **WAIT cross-check** below before ending the turn: the mod wakes the session when the run can move, so its view must match the WAIT just fetched. Under `poll`, schedule a wakeup after `retryAfterSeconds` (else `wake.fallbackWakeupSeconds`). |
    | `CONTINUE` | If the companion tool exists, call it with `{action: "claimed", runId, instructionId}` (the envelope's `instructionId`), then go to 3. The claim tells the mod this lease is the session's own, so answering a blocker raised on it wakes the session. |
+
+   **WAIT cross-check (push only).** Before ending a turn on `WAIT`, call the companion tool with
+   `{action: "status", runId}` and take the row in `runs[]` for this run:
+   - **Consistent: end the turn.** The row's `position` equals the fetched envelope's `position`. A row without
+     `position` (an older mod) is consistent when its `control` is `WAIT` and its `reasonCode` and `instructionId`
+     equal the envelope's. A fetched `WAIT` whose `reasonCode` is `lease_busy` is also consistent with a row whose
+     `control` is `CONTINUE` and `leaseHeld` is `true` (the lease another driver holds).
+   - **Anything else: re-watch once.** Call `{action: "watch", runId}`. End the turn only if the reply has
+     `refreshed: true` and `wake.effective` is still `push`. Otherwise follow the reply's `wake.effective`: `poll`,
+     schedule the wakeup as the `WAIT` row says; `unavailable` (or `refreshed: false`), print `wake.reason` (or that
+     the companion could not refresh the run), say `/devorch:step <runId>` resumes the run, and end the turn.
+
+   Branch only on `position`, `refreshed`, `wake.effective`, `control`, `reasonCode`, `leaseHeld` and
+   `instructionId`; the row's other liveness fields are diagnostics.
 
    The answer to a blocker can be given from here with `/devorch-answer <slug> <ref> <answer> [-- <note>]` (mod) or
    `devorch blocker answer <slug> <ref> --text ... [--note ...]` (CLI); never answer it yourself. A multiple-choice

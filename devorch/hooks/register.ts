@@ -14,7 +14,7 @@ import {
   SETTINGS_DEBOUNCE_MS, SETTINGS_POLL_MS, settingsHint, settingsSignature, terminalAction, tokenOf, UNRESOLVED,
   updateHint, versionArgv, waitArgv, wakePolicy, watchArgv, type ClaimState, type Settings, type WakeHealth,
   captureArg, captureChanged, transcriptPathOf,
-  type WatchEntry,
+  type WatchEntry, NO_POSITION_PROBE, stderrShapes, type PositionProbeState,
   CONTEXT_TIMEOUT_MS, DEFAULT_TOGGLES, STATUS_VIEW_KEY, applyToggle, canLookUpSlug, claimsCurrent, contextArgv,
   nextStepClock, parseStatusArgs, projectSlug, restoreToggles, runToastText, togglesText, type StepClock, type ToggleName,
   PROBE_TIMEOUT_MS, WORK_ITEM_WATCH_FEATURE, isRunId, afterWorkItemExit, canWatchWorkItems, isWorkItemKey, matchingWatches,
@@ -26,8 +26,12 @@ import {
   type PresetSource, type UnwatchReason, type UnwatchedEntry, type WatchOrigin,
   QUESTIONS_TIMEOUT_MS, WORK_ITEM_QUESTIONS_FEATURE, desiredSubscriptions, questionsArgv,
   PRESETS_REPORT_AFTER, presetsRetryDelayMs, presetsWriteToastText,
-  AUTO_WATCH_TOOLS, unwatchedByUser, workItemOfToolCall,
+  AUTO_WATCH_TOOLS, unwatchedByUser, workItemOfToolCall, type PositionProbeOutcome,
 } from './supervision.ts'
+import {
+  POSITION_PROBE_TIMEOUT_MS, STALE_PROBE_MS, afterProbe, afterRearm, canRespawnFeed, classifyProbe, isConclusive, positionProbeArgv,
+  probeTrigger, rewatchFields, turnProbeDue, type ProbeWhy,
+} from './probe.ts'
 import {
   INITIAL_BAND, bandReducer, parseEventsLine, type BandState, type LossReason,
   INITIAL_QUESTIONS, QUESTIONS_DEBOUNCE_MS, decideWorkItemWake, lifecycleUnwatch, parseQuestionsRead,
@@ -128,6 +132,21 @@ type Run = {
   respawn: boolean
   /** When the last envelope line for this run arrived (debug strip). */
   lastEventAt: number | null
+  /** When the last feed line for this run arrived (a child's line or a poll's answer), stamped before dedupe so a
+   * repeated token still proves the feed is alive (DEV-279). A probe's envelope never stamps it. */
+  lastFeedLineAt: number | null
+  /** The position probe's state (DEV-279): inert until the probe lands, so `stale` is false. */
+  positionProbe: PositionProbeState
+  /** The per-run silence timer that schedules the next probe; null while none is armed. */
+  probeTimer: Timer | null
+  /** The probe in flight for this run (a second trigger joins it), null while none runs. */
+  probeInFlight: Promise<PositionProbeOutcome | null> | null
+  /** When a probe last respawned this run's own watch child (rate limit, STALE_PROBE_MS). */
+  probeRespawnAt: number | null
+  /** When the last conclusive probe (a match or a mismatch) settled: spaces the turn-end probes (F6, AC-14). */
+  lastConclusiveProbeAt: number | null
+  /** evaluate() scheduled a wake submit that has not set pendingWake yet: a hand-back then stays back (one firing). */
+  wakeQueued: boolean
   /** The duration of the last CLI call the mod made for this run (`run wait` or `run context`), ms (debug strip). */
   lastRttMs: number | null
   /** The watch is a set of presets on its base URL's shared `devorch events` child (DEV-176 phase 3), not a child of
@@ -188,6 +207,8 @@ type EventsChild = {
   writeFailures: number
   /** The pending retry of a failed presets write. */
   writeRetry: Timer | null
+  /** When a position probe last respawned this child (rate limit, STALE_PROBE_MS: it re-reads every preset). */
+  probeRespawnAt: number | null
 }
 
 /** A work-item watch's display name: its slug (always known: from the key, the probe or a line). */
@@ -214,6 +235,10 @@ type Ops = {
   unwatch: (key: string, reason?: UnwatchReason) => Promise<void>
   firstSignal: (run: Run) => Promise<void>
   evaluateAll: () => void
+  /** A re-watch of a watched run (DEV-279 AC-3): probe the server before the watch reply, never a hand-back (F3). */
+  rewatch: (run: Run) => Promise<{ refreshed: boolean; viewMoved: boolean }>
+  /** SETTLE_MS after a main-loop turn: probe WAIT or unclaimed run watches, spaced by TURN_PROBE_MIN_MS (AC-14). */
+  probeAfterTurn: () => void
   answer: (slug: string, blockerRef: string, text: string) => Promise<string>
   /** The step skill's claim handshake (C1/C4): `claimed` after a CONTINUE fetch, `handback` after apply. */
   claim: (run: Run, action: 'claimed' | 'handback', instructionId: string) => void
@@ -238,6 +263,11 @@ export const register: Register = (on, options) => {
   /** Why this session no longer uses the events child (its ready line spoke another protocol, or it exited with a usage
    * error before ready): every watch then runs today's per-watch child (AC-15). Null while events is usable. */
   let eventsOff: string | null = null
+  /** Why this session no longer probes run positions (the CLI refused `run wait --seconds 0` with a usage exit), or
+   * null while it does (DEV-279 AC-10). */
+  let probingOff: string | null = null
+  /** Runs whose companion watch is waiting on a re-watch probe: a stale flip then hands back through the reply (F3). */
+  const rewatching = new Set<string>()
   /** The last write of each presets file, so a closed child's final write never lands after its successor's. */
   const fileWrites = new Map<string, Promise<void>>()
   /** Children told to close whose process has not exited yet (AC-6: a new child of their base URL waits for them). */
@@ -278,6 +308,7 @@ export const register: Register = (on, options) => {
     return health({
       pollMode: settings.wakeMode === 'poll', cliOk: cli.ok, cliReason: cli.reason, stopHookArmed,
       wakeBroken: wakeHealth.wakeBroken, rung: run ? run.ladder.rung : null,
+      feedStale: run ? run.positionProbe.stale : false,
     })
   }
 
@@ -322,7 +353,8 @@ export const register: Register = (on, options) => {
           kind: r.entry.kind,
           origin: originOf(r),
           ...(r.entry.kind === 'workItem' ? { workItem: r.entry.slug } : {}),
-          ...runStatus({ runId: r.currentRunId ?? '', baseUrl: r.entry.baseUrl, pendingWake: r.pendingWake, latest: r.latest, ladder: r.ladder, claim: r.claim }),
+          ...runStatus({ runId: r.currentRunId ?? '', baseUrl: r.entry.baseUrl, pendingWake: r.pendingWake, latest: r.latest, ladder: r.ladder, claim: r.claim,
+            liveness: { now: now(), lastFeedLineAt: r.lastFeedLineAt, probe: r.positionProbe } }),
           ...(r.currentRunId === null ? { runId: null } : {}),
           healthy: healthOf(r).healthy,
         })),
@@ -360,6 +392,12 @@ export const register: Register = (on, options) => {
         logFlush = null
         void flushLog()
       })
+    }
+
+    /** A child's stderr piece, logged by shape only (DEV-279 AC-1): one `stderr` entry per line with its preset id and
+     * exception type, never its text, so the next stall names its layer. */
+    function logStderr(key: string, text: string): void {
+      for (const shape of stderrShapes(text)) log(key, 'stderr', { shape })
     }
 
     async function flushLog(): Promise<void> {
@@ -413,6 +451,7 @@ export const register: Register = (on, options) => {
           settingsHint: settingsHint(settings),
           updateNotice: updateNoticeText,
           lostHint: lostWatchHint(unwatchedList, now()),
+          stale: shown.some((r) => r.positionProbe.stale),
         },
         toggles,
         mainTurnActive: turnRunning,
@@ -667,6 +706,7 @@ export const register: Register = (on, options) => {
           return
         }
         const why = decision.why
+        run.wakeQueued = true
         $.clock.after(0, () => void submit(runId, 'wake', why))
       } else if (decision.retryInMs !== undefined) {
         $.clock.after(decision.retryInMs, () => evaluate(run))
@@ -676,9 +716,21 @@ export const register: Register = (on, options) => {
     async function submit(runId: string, why: 'wake' | 'hand-back', wakeWhy: string | null): Promise<void> {
       const run = runs.get(runId)
       if (!run || run.entry.kind !== 'run') return
+      // A wake already on its way fires the step skill, which reads the new wake.effective itself: a hand-back from
+      // the same moment (a probe that ingested a moved position and set stale) would only fire it twice (DEV-279).
+      if (why === 'hand-back' && (run.pendingWake || run.wakeQueued)) {
+        // Undo checkHandBack's latch: if that wake expires or is rejected, the next checkHandBack hands back then.
+        run.handedBack = false
+        run.reportedHealthy = true
+        diag.submit = { at: now(), stage: 'skipped: hand-back behind a wake' }
+        log(runId, 'hand-back-skipped', { token: run.lastToken })
+        return
+      }
       diag.submit = { at: now(), stage: 'entered' }
       stopHookArmed = await $.fs.exists(`${cwd}/${STOP_HOOK_MARKER}`).catch(() => false)
       diag.submit = { at: now(), stage: 'marker-checked' }
+      // From here to pendingWake no await runs, so the queued flag hands over without a gap.
+      if (why === 'wake') run.wakeQueued = false
       if (stopHookArmed) {
         redraw()
         return
@@ -733,19 +785,184 @@ export const register: Register = (on, options) => {
       checkHandBack(run)
     }
 
+    // ---- the position probe (DEV-279 phase 2): decisions in probe.ts, effects here --------------------------------
+
+    function probeEligible(run: Run): boolean {
+      return probeTrigger({ kind: run.entry.kind, rung: run.ladder.rung, features: cli.features, disabled: probingOff !== null || !cli.ok, stopped: run.stopped })
+    }
+
+    /** (Re)arm the run's silence timer: STALE_PROBE_MS after the last feed line or probe, probe the server. Only the live
+     * Run of a run watch gets one; stop() cancels it. An ineligible run (rung 3 or 4 for now) just re-arms. */
+    function armProbeTimer(run: Run): void {
+      run.probeTimer?.cancel()
+      run.probeTimer = null
+      if (run.stopped || run.entry.kind !== 'run' || probingOff !== null || runs.get(run.key) !== run) return
+      run.probeTimer = $.clock.after(STALE_PROBE_MS, () => {
+        run.probeTimer = null
+        if (probeEligible(run)) void probeNow(run, 'silence')
+        else armProbeTimer(run)
+      })
+    }
+
+    /** A feed line arrived for the run at `at`: it re-arms a stale view (F1) and restarts the silence timer. */
+    function feedAlive(run: Run, at: number): void {
+      if (run.entry.kind !== 'run') return
+      rearm(run, at, 'feed line')
+      armProbeTimer(run)
+    }
+
+    /** The feed showed it is re-armed at `at` (F1, AC-11): clear a stale view marked before it. `inclusive`: a per-run
+     * child spawned in the same millisecond as the stale flag counts (its respawn was requested by that probe). */
+    function rearm(run: Run, at: number, signal: string, inclusive = false): void {
+      const cleared = afterRearm(run.positionProbe, at, inclusive)
+      if (!cleared) return
+      run.positionProbe = cleared
+      log(run.key, 'stale', { why: `clear: ${signal}` })
+      redraw()
+      checkHandBack(run)
+    }
+
+    /**
+     * A re-watch of a watched run (AC-3, TQ-3): probe the server before the watch reply, at most
+     * POSITION_PROBE_TIMEOUT_MS (the probe process carries that timeout; a probe already in flight is joined). A moved
+     * position is ingested (and evaluated) before this resolves. Never a hand-back (F3): the caller's reply reports
+     * health. `refreshed` false when the probe failed or the watch is not probed (rung 3 or 4, an older CLI).
+     */
+    async function rewatch(run: Run): Promise<{ refreshed: boolean; viewMoved: boolean }> {
+      if (run.entry.kind !== 'run') return rewatchFields(null)
+      rewatching.add(run.key)
+      try {
+        return rewatchFields(await probeNow(run, 'rewatch'))
+      } catch {
+        return rewatchFields(null)
+      } finally {
+        rewatching.delete(run.key)
+      }
+    }
+
+    /**
+     * SETTLE_MS after a main-loop turn ended (AC-14, TQ-6): probe each run watch whose view is a WAIT or that the
+     * session holds no claim on, unless its last conclusive probe or feed line is under TURN_PROBE_MIN_MS old (F6). Called
+     * from the turn.complete timer, never inside the hook; each probe runs in the background.
+     */
+    function probeAfterTurn(): void {
+      const t = now()
+      for (const run of [...runs.values()]) {
+        if (run.entry.kind !== 'run' || run.stopped || run.probeInFlight || !probeEligible(run)) continue
+        const p = run.latest ? positionOf(run.latest) : null
+        const due = turnProbeDue({
+          control: p?.control ?? null,
+          claimed: run.claim.claimedInstructionId !== null,
+          now: t,
+          lastConclusiveAt: run.lastConclusiveProbeAt,
+          lastFeedLineAt: run.lastFeedLineAt,
+        })
+        if (due) void probeNow(run, 'turn-end')
+      }
+    }
+
+    /** One probe per run at a time (AC-13): a second trigger joins the one in flight. */
+    function probeNow(run: Run, why: ProbeWhy): Promise<PositionProbeOutcome | null> {
+      if (run.probeInFlight) return run.probeInFlight
+      if (!probeEligible(run)) return Promise.resolve(null)
+      const p: Promise<PositionProbeOutcome | null> = runProbe(run, why).finally(() => {
+        if (run.probeInFlight === p) run.probeInFlight = null
+      })
+      run.probeInFlight = p
+      return p
+    }
+
+    /** When a probe last respawned the feed that serves the run: its base URL's shared child, or its own child. */
+    function feedRespawnAt(run: Run): number | null {
+      return run.viaEvents ? (children.get(run.entry.baseUrl)?.probeRespawnAt ?? null) : run.probeRespawnAt
+    }
+
+    /** Ask the feed that serves the run to restart (the respawn flag makes its exit a planned restart, not a death), at
+     * most once per STALE_PROBE_MS per child (AC-13, G-17). A shared child's respawn rewrites the presets file first, so
+     * the run's preset starts from the token the probe just ingested. */
+    function respawnFeed(run: Run): void {
+      const t = now()
+      if (run.viaEvents) {
+        const child = children.get(run.entry.baseUrl)
+        if (!child || child.stopped || !child.proc || !canRespawnFeed(child.probeRespawnAt, t)) return
+        child.probeRespawnAt = t
+        child.respawn = true
+        log('events', 'respawn-requested', { why: `probe ${child.baseUrl}` })
+        void child.proc.return(undefined).catch(() => {})
+        return
+      }
+      if (!run.child || !canRespawnFeed(run.probeRespawnAt, t)) return
+      run.probeRespawnAt = t
+      run.respawn = true
+      log(run.key, 'respawn-requested', { why: 'probe' })
+      void run.child.return(undefined).catch(() => {})
+    }
+
+    /**
+     * One position probe (decisions 2 and 3): a one-shot `run wait --seconds 0`, classified against the view, then
+     * ingest (a mismatch: the due wake fires even under push), respawn, and the stale flag with its single hand-back.
+     * The result applies only to the same live Run (F6): an unwatch or a new watch during the probe drops it.
+     */
+    async function runProbe(run: Run, why: ProbeWhy): Promise<PositionProbeOutcome | null> {
+      const exe = cli.exe
+      if (!exe || run.entry.kind !== 'run') return null
+      const runId = run.entry.runId
+      const startedAt = now()
+      run.positionProbe = { ...run.positionProbe, inFlight: true }
+      let exitCode: number | null = null
+      let stdout = ''
+      try {
+        const r = await $.process.run(positionProbeArgv(exe, runId, run.entry.baseUrl), { timeoutMs: POSITION_PROBE_TIMEOUT_MS })
+        exitCode = r.exitCode
+        stdout = r.stdout
+      } catch {
+        exitCode = null // could not start, or the timeout killed it
+      }
+      const rttMs = now() - startedAt
+      if (run.stopped || runs.get(run.key) !== run) return null
+      run.lastRttMs = rttMs
+      const c = classifyProbe({ exitCode, stdout, startedAt, lastFeedLineAt: run.lastFeedLineAt, viewToken: run.lastToken, runId })
+      if (c.usage && probingOff === null) {
+        probingOff = `devorch run wait exited ${exitCode} (usage)`
+        log(run.key, 'probe-off', { exitCode })
+      }
+      const r = afterProbe(run.positionProbe, c.outcome, { now: now(), feedRespawnAt: feedRespawnAt(run) })
+      run.positionProbe = r.state
+      if (isConclusive(c.outcome)) run.lastConclusiveProbeAt = r.state.at
+      log(run.key, 'probe', { why: `${why} ${c.outcome}`, token: c.token, rttMs, ...(exitCode !== 0 ? { exitCode } : {}) })
+      if (r.ingest && c.envelope) await onEnvelope(run, c.envelope, 'probe')
+      if (run.stopped || runs.get(run.key) !== run) return c.outcome
+      if (r.respawn) respawnFeed(run)
+      redraw()
+      if (r.staleSet) {
+        log(run.key, 'stale', { why: 'set' })
+        // F3: a re-watch waiting on this probe reports the flip in its own reply (healthy false, wake.effective), so
+        // it submits no hand-back wake; the reply marks the run as reported unhealthy.
+        if (why !== 'rewatch' && !rewatching.has(run.key)) checkHandBack(run)
+      }
+      armProbeTimer(run)
+      return c.outcome
+    }
+
     // ---- one line from the CLI ---------------------------------------------------------------------------------
 
     async function onLine(run: Run, line: string): Promise<void> {
       const envelope = parseEnvelope(line)
       if (!envelope || run.stopped) return
-      return onEnvelope(run, envelope)
+      return onEnvelope(run, envelope, 'feed')
     }
 
     /** One envelope of a watch, from its own child's line or from a position line of the shared events child (the
-     * same envelope bytes either way, so the band, claims and wakes behave as before). */
-    async function onEnvelope(run: Run, envelope: PlatformEventEnvelope): Promise<void> {
+     * same envelope bytes either way, so the band, claims and wakes behave as before). `source` says whether it came
+     * from the feed or from a position probe (DEV-279): only a feed line stamps `lastFeedLineAt`, before dedupe, so a
+     * repeated token still counts as the feed being alive. */
+    async function onEnvelope(run: Run, envelope: PlatformEventEnvelope, source: 'feed' | 'probe'): Promise<void> {
       if (run.stopped) return
       run.lastEventAt = now()
+      if (source === 'feed') {
+        run.lastFeedLineAt = run.lastEventAt
+        feedAlive(run, run.lastFeedLineAt)
+      }
       if (run.entry.kind === 'workItem') return onWorkItemEnvelope(run, envelope)
       const d = dedupe(run.lastToken, envelope)
       if (!d.dispatch) return
@@ -773,7 +990,10 @@ export const register: Register = (on, options) => {
         terminal = terminalAction(envelope, turnRunning, idleForMs())
       }
       redraw()
-      await dispatcher.dispatch(envelope)
+      // F2 (AC-12): a probe's envelope starts the handlers without waiting for them, so a handler that never resolves
+      // cannot hold back the wake the probe found; a feed line keeps today's order.
+      if (source === 'probe') void dispatcher.dispatch(envelope).catch(() => {})
+      else await dispatcher.dispatch(envelope)
       if (terminal === 'seen') return finishRun(run)
       evaluate(run)
       // A run watch child exits 0 after its terminal line and the watch ends then; the shared child keeps running, so
@@ -877,6 +1097,8 @@ export const register: Register = (on, options) => {
           const child = $.process.spawn({ argv })
           run.child = child
           log(run.key, 'spawn', { rung: run.ladder.rung })
+          // F1 (AC-11): a run's own child spawned after its view went stale is the feed re-armed.
+          if (run.entry.kind === 'run') rearm(run, now(), 'spawn', true)
           const splitter = new LineSplitter()
           for (;;) {
             const piece = await child.next()
@@ -884,7 +1106,10 @@ export const register: Register = (on, options) => {
               code = piece.value.code
               break
             }
-            if (piece.value.stream !== 'stdout') continue
+            if (piece.value.stream !== 'stdout') {
+              logStderr(run.key, piece.value.text)
+              continue
+            }
             for (const line of splitter.push(piece.value.text)) await onLine(run, line)
           }
           for (const line of splitter.flush()) await onLine(run, line)
@@ -1078,7 +1303,7 @@ export const register: Register = (on, options) => {
       child = {
         baseUrl, file: presetsFilePath(dataDir, baseUrl), ladder: { rung: 1, restarts: 0, reason: 'watching' }, proc: null,
         band: INITIAL_BAND, everReady: false, respawn: false, stopped: false, written: null, writing: Promise.resolve(),
-        writeFailures: 0, writeRetry: null,
+        writeFailures: 0, writeRetry: null, probeRespawnAt: null,
       }
       children.set(baseUrl, child)
       run.ladder = child.ladder
@@ -1126,7 +1351,10 @@ export const register: Register = (on, options) => {
               code = piece.value.code
               break
             }
-            if (piece.value.stream !== 'stdout') continue
+            if (piece.value.stream !== 'stdout') {
+              logStderr('events', piece.value.text)
+              continue
+            }
             for (const line of splitter.push(piece.value.text)) {
               if ((await onEventsLine(child, line)) === 'unsupported') {
                 unsupported = true
@@ -1242,6 +1470,10 @@ export const register: Register = (on, options) => {
       // DEV-176 phase 4: the question and lifecycle keys of a watched work item (`q:<id>`, `wil:<id>`).
       const keyed = parsed.type === 'subscribed' || parsed.type === 'change' ? null : a.kind === 'lost' ? subscriptionOf(a.sub) : null
       if (parsed.type === 'subscribed') {
+        // F1 (AC-11): the ack for a run watch's preset is the shared child saying it is re-armed for that run; after a
+        // respawn it may be the only line it writes (the preset seeds from the token the mod already holds).
+        const watcher = attachedRuns(child).find((w) => w.entry.kind === 'run' && presetIdOf(w.entry) === parsed.id)
+        if (watcher) rearm(watcher, now(), 'subscribed')
         const s = subscriptionOf(parsed.id)
         const owner = s ? attachedRuns(child).find((w) => w.entry.kind === 'workItem' && w.workItemId === s.workItemId) : undefined
         if (s?.feature === 'questions' && owner) {
@@ -1275,7 +1507,7 @@ export const register: Register = (on, options) => {
       // A preset no watch owns is a work item's current-run preset (capture and hooks only): its lines are not read.
       const owner = attachedRuns(child).find((w) => presetIdOf(w.entry) === a.sub)
       if (!owner) return 'ok'
-      if (a.kind === 'position') await onEnvelope(owner, a.envelope)
+      if (a.kind === 'position') await onEnvelope(owner, a.envelope, 'feed')
       else await lose(owner, a.reason)
       return 'ok'
     }
@@ -1385,6 +1617,7 @@ export const register: Register = (on, options) => {
         latest: null, lastToken, pendingWake: false, claim: NO_CLAIM, expiry: null, retry: null, child: null, stopped: false,
         reportedHealthy: false, handedBack: false, firstSignal: [], sawFirst: false, retryWatch: false,
         slug: { kind: 'pending' }, slugLookup: null, step: null, lastEventAt: null, lastRttMs: null, respawn: false,
+        lastFeedLineAt: null, positionProbe: NO_POSITION_PROBE, probeTimer: null, probeInFlight: null, probeRespawnAt: null, lastConclusiveProbeAt: null, wakeQueued: false,
         viaEvents: false, ...itemFields(),
       }
       runs.set(runId, run)
@@ -1397,6 +1630,8 @@ export const register: Register = (on, options) => {
         void lookUpSlug(run)
         void superviseWatch(run)
       } else offline(run)
+      // A feed that never writes a line still gets probed (DEV-279): the silence timer starts with the watch.
+      armProbeTimer(run)
       return run
     }
 
@@ -1436,6 +1671,7 @@ export const register: Register = (on, options) => {
         latest: null, lastToken, pendingWake: false, claim: NO_CLAIM, expiry: null, retry: null, child: null, stopped: false,
         reportedHealthy: false, handedBack: false, firstSignal: [], sawFirst: false, retryWatch: false,
         slug: { kind: 'ok', slug: shown }, slugLookup: null, step: null, lastEventAt: null, lastRttMs: null, respawn: false,
+        lastFeedLineAt: null, positionProbe: NO_POSITION_PROBE, probeTimer: null, probeInFlight: null, probeRespawnAt: null, lastConclusiveProbeAt: null, wakeQueued: false,
         viaEvents: false, ...itemFields(),
       }
       runs.set(run.key, run)
@@ -1517,6 +1753,8 @@ export const register: Register = (on, options) => {
       run.expiry?.cancel()
       run.retry?.cancel()
       run.questionsTimer?.cancel()
+      run.probeTimer?.cancel() // unwatch and shutdown both stop here (AC-13)
+      run.probeTimer = null
       signalFirst(run)
       try {
         await run.child?.return(undefined) // ends the loop, which kills the child
@@ -1778,7 +2016,10 @@ export const register: Register = (on, options) => {
       }
     }
 
-    ops = { watch, watchWorkItem, autoAttach, autoWatchSlug, probe, ensureCli, unwatch, firstSignal, evaluateAll, answer, claim, mainTurnStarted, setToggle, redraw, shutdown, respawnWatches }
+    ops = {
+      watch, watchWorkItem, autoAttach, autoWatchSlug, probe, ensureCli, unwatch, firstSignal, evaluateAll, answer, claim, mainTurnStarted, setToggle, redraw,
+      shutdown, respawnWatches, rewatch, probeAfterTurn,
+    }
 
     let settingsPoll: Timer | null = null
 
@@ -1933,7 +2174,11 @@ export const register: Register = (on, options) => {
       lastTurnEnd = now()
       ops?.redraw() // idle again unless this session still holds a claim (AC-5)
       // Re-evaluate once the settle window has passed, from a timer: never submit inside the hook (D2, TQ-13).
-      $.clock.after(SETTLE_MS, () => ops?.evaluateAll())
+      // Then probe the run watches the session waits on, so a silent feed is caught at the next idle (DEV-279 AC-14).
+      $.clock.after(SETTLE_MS, () => {
+        ops?.evaluateAll()
+        ops?.probeAfterTurn()
+      })
     }
     return next(e)
   })
@@ -2025,17 +2270,26 @@ export const register: Register = (on, options) => {
       if (!allowed.ok) return reply({ watching: false, healthy: false, reason: allowed.reason })
       if (input.baseUrl !== undefined && !isBaseUrl(input.baseUrl)) return reply({ watching: false, healthy: false, reason: 'baseUrl must be an http(s) URL' })
       let run: Run
+      const existed = runs.get(runId)?.entry.kind === 'run'
       try {
         run = await ops.watch(runId, input.baseUrl)
       } catch (error) {
         return reply({ watching: false, healthy: false, reason: error instanceof Error ? error.message : 'watch failed' })
       }
+      // DEV-279 AC-3: a re-watch of a watched run probes the server (10 s bound) and ingests a moved position first, so
+      // a firing corrects a stale view instead of answering from the old snapshot.
+      const refresh = existed ? await ops.rewatch(run) : null
       await ops.firstSignal(run)
       // Auto-watch: the run's work item follows once its slug is known (in the background; the reply does not wait).
       void ops.autoAttach(run)
       const h = healthOf(run)
       run.reportedHealthy = h.healthy
-      return reply({ watching: runs.has(runId), ...h, wake: wakePolicy(settings.wakeMode, h, settings.fallbackWakeupSeconds) })
+      const row = refresh ? ((statusObject(runId).runs as Record<string, unknown>[]).find((r) => r.kind === 'run') ?? null) : null
+      return reply({
+        watching: runs.has(runId), ...h, wake: wakePolicy(settings.wakeMode, h, settings.fallbackWakeupSeconds),
+        // Re-watch only: the run's status row after the probe, whether the probe read the server, and whether it moved.
+        ...(refresh ? { run: row, refreshed: refresh.refreshed, viewMoved: refresh.viewMoved } : {}),
+      })
     }
     if (input.action === 'unwatch') {
       await ops.unwatch(String(input.runId ?? ''))

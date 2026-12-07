@@ -61,6 +61,9 @@ export interface HealthInput {
   /** A watch the mod lost and did not restore (DEV-176 AC-10, `lostWatchHint` in supervision.ts): what was lost and
    * why, by slug and reason only. Optional so older callers compose unchanged. */
   lostHint?: string | null
+  /** A watched run's view lags the server (DEV-279, the position probe's two-mismatch verdict): shown as `view stale`
+   * in the warn tone. Optional so older callers compose unchanged. */
+  stale?: boolean
 }
 
 export interface ViewToggles {
@@ -213,7 +216,7 @@ function stateWord(d: DerivedState): string {
 
 /**
  * The right-side segments, in order and each only when true: Stop-hook armed, `offline: <reason>`, the rung label
- * for rungs 2-4, wake broken, wake: poll, the update hint, the settings hint, a lost watch, then the new-version notice (the
+ * for rungs 2-4, view stale, wake broken, wake: poll, the update hint, the settings hint, a lost watch, then the new-version notice (the
  * rightmost, in the info tone). Empty when everything is healthy and no newer version is known.
  */
 export function healthSegments(h: HealthInput, rung: Rung | null): Segment[] {
@@ -224,6 +227,7 @@ export function healthSegments(h: HealthInput, rung: Rung | null): Segment[] {
     const mark = RUNG_GLYPH[rung]
     out.push({ text: mark ? `${mark} ${RUNG_LABEL[rung]}` : RUNG_LABEL[rung], tone: RUNG_TONE[rung] })
   }
+  if (h.stale) out.push({ text: 'view stale', tone: 'warn' })
   if (h.wakeBroken) out.push({ text: 'wake broken', tone: 'bad' })
   if (h.pollMode) out.push({ text: 'wake: poll', tone: 'muted' })
   if (h.updateHint) out.push({ text: h.updateHint, tone: 'muted' })

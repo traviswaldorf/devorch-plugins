@@ -268,6 +268,46 @@ These are local DevOrch settings: they govern only this machine's tooling and th
 product behavior for an org or a user is a platform setting stored on the server (source: the DevOrch workspace rule
 `.claude/rules/general/settings-placement.md`).
 
+### Run view liveness
+
+The mod's view of a run comes from a feed that writes a line only when the position changes, so silence alone can't
+tell a quiet run from a feed that stopped. The mod checks its view against the server with a **position probe**: one
+`devorch run wait <runId> --seconds 0` process (a read that never parks), at most 10 s, one at a time per run, on run
+watches served live (rungs 1 and 2). A probe runs:
+
+- after 5 min with no feed line and no probe for the run (the silence timer);
+- on a **re-watch**: the companion `watch` of a run already watched waits for a probe before it answers;
+- SETTLE_MS after a main-loop turn ends, for a run whose view is a `WAIT` or that the session holds no claim on, at
+  most once per 30 s per run (counted from the last conclusive probe or feed line).
+
+A probe whose token differs from the view's ingests the server's position (so a due wake still fires), restarts the
+feed (at most once per 5 min per child), and on the second such mismatch marks the view **stale**. A stale run is
+unhealthy with the reason `run view stale (server moved, feed silent)`: `wake.effective` becomes `poll` under
+`auto` and `unavailable` under `push`, the mod hands the wake back once, and the band shows `view stale`. Stale clears
+only when the feed shows it is re-armed (its `subscribed` acknowledgement, a new per-run child, or a feed line).
+
+`status` rows (`runs[]`) carry these fields next to the existing ones:
+
+| Field | Meaning | Skills may branch on it |
+|---|---|---|
+| `position` | The position token of the view, the same token the server puts in an instruction envelope's `position`. | yes |
+| `stale` | The view is marked stale (see above). | yes |
+| `feedAgeMs` | Milliseconds since the last feed line for the run; null before the first. | no (diagnostic) |
+| `lastProbeAgeMs` | Milliseconds since the last probe settled; null before the first. | no (diagnostic) |
+| `probeOutcome` | The last probe's outcome: `match`, `mismatch`, `inconclusive` (a feed line raced it) or `failed`. | no (diagnostic) |
+
+A re-watch's `watch` reply adds:
+
+| Field | Meaning |
+|---|---|
+| `refreshed` | The probe read the server's position (`match`, `mismatch` or `inconclusive`); false when it failed or timed out, or the run is not probed (rung 3 or 4, a CLI without `run wait`). |
+| `viewMoved` | The probe found the server past the view and ingested the new position before the reply. |
+| `run` | The run's `status` row after the probe. |
+
+A stale flip during a re-watch's probe submits no hand-back wake: the reply itself reports `healthy` and
+`wake.effective`. The step skill's WAIT cross-check (`skills/step/SKILL.md`) uses `position`, `refreshed` and
+`wake.effective` with the existing `control`, `reasonCode`, `leaseHeld` and `instructionId`.
+
 Put a setting in a DevOrch settings file, for example a team default in the committed `.devorch/settings.json`:
 
 ```json
