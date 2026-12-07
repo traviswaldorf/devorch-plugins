@@ -28,7 +28,7 @@ The stored step outputs of a run or a work item, by key, stage or producer step,
 |---|---|---|
 | `diff_step_output` | `devorch tool call diff_step_output --arg runId=<runId> --arg key=<key>` | Compare two revisions of a run artifact: to defaults to the head and from to the revision before it. |
 | `get_step_output` | `devorch tool call get_step_output --arg runId=<runId> --arg key=<key>` | Read a run artifact (an upstream step's output) by key, e.g. problem or scope-l1. |
-| `list_step_outputs` | `devorch artifacts read <runId>`<br>`devorch tool call list_step_outputs --arg runId=<runId>` | List a run's artifacts: each {key, instanceKey, repoRef?, contractKey, revisionCount, head (receipt), format, updatedAt, latestEvaluation, producer} where producer is the {stage, stepKey, pass, round} of the step that wrote the head revision, or null. |
+| `list_step_outputs` | `devorch artifacts read <runId>`<br>`devorch tool call list_step_outputs --arg runId=<runId>` | List a run's artifacts: each {key, instanceKey, repoRef?, contractKey, revisionCount, head (receipt), format, updatedAt, latestEvaluation, producer} where producer is the {stage, stepKey, pass, round} of the step that wrote the head revision, or null; plus view, caption and link (each omitted when null) when the head's contract declares x-render: the renderer name, the label (at most 200 characters) and an https link read from the head value. |
 | `list_work_item_artifacts` | `devorch artifacts read <slug>`<br>`devorch tool call list_work_item_artifacts --arg slug=<slug>` | A work item's artifacts by slug, no run id needed. run defaults to the current run (else the newest); all lists every run, newest first; N is a run number. |
 
 ### Artifact search
