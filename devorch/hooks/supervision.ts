@@ -1535,8 +1535,9 @@ export function presetsSignature(specs: readonly PresetSpec[], subscriptions: re
  * Why a watch ended: `user` (unwatch), `finished` (its run reached a terminal), `archived`, `not-found` (the work item
  * or run is gone), `refused` (the hub or the server refused the subscription), `rejoin-failed` (refused when rejoined
  * after a reconnect), `child-exit` (its child ended and nothing restored it). DEV-176 phase 4 adds the auto-watch
- * lifecycle: `deleted` (the work item row was deleted), `run-done` (an auto-watched item's current run is DONE),
- * `session-end` (an auto-watch ends with the session).
+ * lifecycle: `deleted` (the work item row was deleted) and `session-end` (an auto-watch ends with the session).
+ * `run-done` is only ever restored from an older mod's state: a finished run no longer ends its item's watch, which
+ * stays in the band, shown done.
  */
 export const UNWATCH_REASONS = ['user', 'finished', 'archived', 'not-found', 'refused', 'rejoin-failed', 'child-exit', 'deleted', 'run-done', 'session-end'] as const
 export type UnwatchReason = (typeof UNWATCH_REASONS)[number]

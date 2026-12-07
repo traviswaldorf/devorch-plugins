@@ -12,7 +12,7 @@
  */
 
 import { EVENTS_PROTOCOL } from './supervision.ts'
-import { SETTLE_MS, parseEnvelope, positionOf, wakeCommand, type PlatformEventEnvelope } from './core.ts'
+import { SETTLE_MS, parseEnvelope, wakeCommand, type PlatformEventEnvelope } from './core.ts'
 
 /** The longest events line the mod reads (a position line carries the server's envelope verbatim). */
 export const MAX_EVENTS_LINE = 256 * 1024
@@ -280,17 +280,11 @@ export function decideAnswerWake(i: AnswerWakeInputs): AnswerWakeDecision {
 
 // ---- auto-watch lifecycle (DEV-176 AC-7, BQ-4) -----------------------------------------------------------------------
 
-/** Why a lifecycle event ends a work-item watch, or null: the item row was deleted (any watch), or an auto-watched
- * item's current run is DONE while no turn runs (BQ-4: Done means the current run is done). */
-export function lifecycleUnwatch(i: {
-  origin: 'manual' | 'auto'
-  turnRunning: boolean
-  change?: { changeType: string } | null
-  latest?: PlatformEventEnvelope | null
-}): 'deleted' | 'run-done' | null {
-  if (i.change && i.change.changeType === 'Deleted') return 'deleted'
-  if (i.origin !== 'auto' || i.turnRunning || !i.latest) return null
-  return positionOf(i.latest)?.control === 'DONE' ? 'run-done' : null
+/** Why a lifecycle event ends a work-item watch, or null: only the item row being deleted (any watch). A finished
+ * run does not end it, automatic or not: the item stays in the band, shown done, as the record of what this session
+ * worked on. Archive arrives through the position path, and an automatic watch also ends with the session. */
+export function lifecycleUnwatch(i: { change?: { changeType: string } | null }): 'deleted' | null {
+  return i.change && i.change.changeType === 'Deleted' ? 'deleted' : null
 }
 
 /** The watches that end with the session: the ones the mod armed itself (`auto`); a manual watch is the person's. */

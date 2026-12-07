@@ -68,7 +68,7 @@ const bandAtom = atom({ plugin: 'devorch', key: 'band' }, null)
  *   event (AC-4);
  * - a watch that ends records why (`unwatched` in `$.state`), so a lost watch is reported, never silent (DEV-188);
  * - a work-item watch (DEV-168) runs one long-lived `devorch work-item watch` child, follows run switches through one
- *   `onRunSwitch`, never wakes the session (TQ-3) and names only the slug in replies, toasts and the band (AC-7);
+ *   `onRunSwitch`, never wakes the session on a position (TQ-3; an answered question can) and names only the slug in replies, toasts and the band (AC-7);
  * - the mod reaches the server only through the CLI's argv and stdout: no HTTP call, no token.
  *
  * Spike-conditional branches (design-L0): this file implements the DEFAULT branch of each row (no console flash on
@@ -420,7 +420,7 @@ export const register: Register = (on, options) => {
     }
 
     function checkHandBack(run: Run): void {
-      if (run.entry.kind !== 'run') return // a work-item watch never wakes the session (TQ-3)
+      if (run.entry.kind !== 'run') return // a work-item position never wakes (TQ-3); answers wake via evaluateAnswer
       const runId = run.entry.runId
       const nowHealthy = healthOf(run).healthy
       if (nowHealthy) {
@@ -459,8 +459,6 @@ export const register: Register = (on, options) => {
         evaluate(run)
         if (run.entry.kind !== 'workItem') continue
         evaluateAnswer(run)
-        // An auto-watched item whose run went DONE during a turn ends once the session is idle (BQ-4).
-        void checkLifecycle(run)
       }
     }
 
@@ -552,34 +550,30 @@ export const register: Register = (on, options) => {
     }
 
     async function submitAnswer(run: Run, command: { command: string; args: string }): Promise<void> {
+      // `diag.submit` records an answer wake as it does a position wake, so `status.lastSubmit` shows it.
+      diag.submit = { at: now(), stage: 'answer: entered' }
       stopHookArmed = await $.fs.exists(`${cwd}/${STOP_HOOK_MARKER}`).catch(() => false)
       if (stopHookArmed || run.stopped || turnRunning) {
+        diag.submit = { at: now(), stage: `answer: skipped: ${stopHookArmed ? 'stop hook armed' : run.stopped ? 'watch stopped' : 'turn running'}` }
         run.answerPending = false
         redraw()
         return
       }
       log(run.key, 'answer-wake-submitted', { why: command.args.startsWith('--') ? 'work-item' : 'run' })
       try {
+        diag.submit = { at: now(), stage: 'answer: command.run called' }
         await $.command.run(command)
-      } catch {
+        diag.submit = { at: now(), stage: 'answer: command.run resolved' }
+      } catch (err) {
+        diag.submit = { at: now(), stage: `answer: command.run rejected: ${String(err).slice(0, 200)}` }
         run.answerPending = false
         $.ui.toast('Could not wake the session for the answer; run /devorch:step yourself')
         log(run.key, 'answer-wake-rejected')
       }
     }
 
-    /** The auto-watch lifecycle on a position (DEV-176 AC-7): an auto-watched item ends when its current run is DONE and
-     * no turn runs. Deletion and archive arrive through their own paths. */
-    async function checkLifecycle(run: Run): Promise<void> {
-      if (run.stopped || run.entry.kind !== 'workItem') return
-      const why = lifecycleUnwatch({ origin: originOf(run), turnRunning, latest: run.latest })
-      if (why === null) return
-      $.ui.toast(`${itemSlug(run)}: run done; stopped watching`)
-      await unwatch(run.key, why)
-    }
-
     function evaluate(run: Run): void {
-      // A work-item watch updates the band and toasts only; it never wakes the session (TQ-3, AC-14, G-22).
+      // A work-item position updates the band and toasts only; it never wakes the session (TQ-3, AC-14, G-22).
       if (run.stopped || run.entry.kind !== 'run') return
       const runId = run.entry.runId
       const decision = decideWake({
@@ -753,8 +747,8 @@ export const register: Register = (on, options) => {
       // work-item.position line, so a work-item watch looks to it exactly like a run watch.
       if (a.latest) await dispatcher.dispatch(a.latest)
       if (a.toast) $.ui.toast(a.toast)
+      // A finished run keeps its item watched: the band shows it done, as a record of what this session worked on.
       if (a.unwatch) await unwatch(run.key, 'archived')
-      else await checkLifecycle(run)
     }
 
     /** The one place a work-item watch moves to a new run (AC-1, G-16): the band row starts over on the new run (its
@@ -1179,7 +1173,7 @@ export const register: Register = (on, options) => {
           const owner = s ? attachedRuns(child).find((w) => w.entry.kind === 'workItem' && w.workItemId === s.workItemId) : undefined
           if (!s || !owner) continue
           if (s.feature === 'questions') scheduleQuestionsRead(owner, QUESTIONS_DEBOUNCE_MS)
-          else if (lifecycleUnwatch({ origin: originOf(owner), turnRunning, change: parsed }) === 'deleted') {
+          else if (lifecycleUnwatch({ change: parsed }) === 'deleted') {
             $.ui.toast(workItemToastText(itemSlug(owner), 'not-found'))
             await unwatch(owner.key, 'deleted')
           }
@@ -1727,16 +1721,17 @@ export const register: Register = (on, options) => {
         ['tool companion', () => $.tool.register({
           name: 'companion',
           description:
-            'The DevOrch companion mod. status {runId?}: the wake policy for the run in `wake` (effective "push": the ' +
-            'companion wakes this session, run the step once and schedule nothing; "poll": the skill drives /loop + ' +
-            'ScheduleWakeup with wake.fallbackWakeupSeconds; "unavailable": wakeMode push but the companion is ' +
-            'unhealthy, report and stop), plus healthy, config and each watched run\'s rung, control, lease and open ' +
-            'blocker refs. watch {runId, baseUrl?}: arm the watch for a run this session drives (answers after the ' +
-            'first event, at most 5 s, with the same wake field); with watch.autoWatch it also follows the run\'s work ' +
-            'item. watch {workItem, baseUrl?}: follow a work item (slug or id) across its runs (sdlc-drive calls it when ' +
-            'it starts work on one); its position never wakes the session, but an answered question on it toasts ' +
-            '"<slug>: BQ-n answered" and, with watch.wakeOnAnswer, wakes it. unwatch {runId} or ' +
-            '{workItem}: stop. claimed {runId, ' +
+            'The DevOrch companion mod: it watches the work items this session works on. watch {workItem, baseUrl?}: ' +
+            'follow a work item (slug or id) across its runs (sdlc-drive calls it when it starts work on one); the band ' +
+            'shows its current run, and keeps it, shown done, after that run finishes; an answered question on it ' +
+            'toasts "<slug>: BQ-n answered" and, with watch.wakeOnAnswer, wakes the session. watch {runId, baseUrl?}: ' +
+            'arm the watch for a run this session drives, which owns that run\'s wakes (answers after the first event, ' +
+            'at most 5 s, with the wake field); with watch.autoWatch it also watches the run\'s work item. status ' +
+            '{runId?}: the wake policy in `wake` (effective "push": the companion wakes this session, run the step once ' +
+            'and schedule nothing; "poll": the skill drives /loop + ScheduleWakeup with wake.fallbackWakeupSeconds; ' +
+            '"unavailable": wakeMode push but the companion is unhealthy, report and stop), plus healthy, config and ' +
+            'each watch with its rung, control, lease and open blocker refs. unwatch {workItem} or {runId}: stop. ' +
+            'claimed {runId, ' +
             'instructionId}: call right after get_next_instruction returns CONTINUE, so that a blocker answered on ' +
             'this session\'s own lease wakes it. handback {runId, instructionId}: call right after ' +
             'apply_instruction_result.',
