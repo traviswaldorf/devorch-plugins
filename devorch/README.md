@@ -217,7 +217,8 @@ and one action (`band`: the band shows it and nothing more, `toast`, `wake`, `ig
 - **Nothing watched.** The status line reads `No work item tracked · /devorch-watch <work item>`.
 
 **How it listens.** One `devorch events` process per backend URL carries every watch, however many items and runs
-are watched: the mod rewrites a presets file listing what it wants, and the CLI subscribes to each item's position,
+are watched: the mod rewrites a presets file listing what it wants (one file per backend and session in the plugin
+data folder, which every session on the machine shares), and the CLI subscribes to each item's position,
 its questions and its own record on the realtime hub. With `watch.transport: longpoll`, `events.enabled: false` or a
 CLI without the `events` feature, each watch runs its own `devorch work-item watch` / `devorch run watch` process
 instead, with the same band and wakes. After `devorch update` the process restarts on the new version where it left
@@ -304,6 +305,7 @@ branch on:
 | `watch.wakeOnAnswer` | | `DEVORCH_WATCH_WAKE_ON_ANSWER` | `true` | An answered question on a watched work item wakes the session; off, it only toasts. |
 | `watch.wakeOnRun` | | `DEVORCH_WATCH_WAKE_ON_RUN` | `true` | A watched work item's run reaching Done, Failed or Cancelled, the item being cancelled, or its run waiting on a person at a gate wakes the session with `/devorch:step --work-item <id>`; off, these only toast. Answered questions follow `watch.wakeOnAnswer`. |
 | `events.enabled` | | `DEVORCH_EVENTS_ENABLED` | `true` | Carry every watch on one shared `devorch events` process per backend; `false` keeps one process per watch. |
+| `events.firstConnectWindowMs` | | `DEVORCH_EVENTS_FIRST_CONNECT_WINDOW_MS` | unset (no limit) | How long a new `devorch events` process keeps retrying its first connect before it exits 75. Unset, it retries on the back-off until the API answers, so a process started during an API outage connects when the API returns. `0` restores the original 3 attempts; another value is a window in milliseconds, up to 300000. |
 | `prompts.forward` | | `DEVORCH_PROMPTS_FORWARD` | `false` | Forward this session's interactive prompts to the Questions screen of the watched work item (see above). |
 | `prompts.kinds` | | `DEVORCH_PROMPTS_KINDS` | `question, plan, elicitation, notice` | Which prompt kinds forward; add `permission` to forward undecided permission requests too. |
 | `prompts.raiseTimeoutMs` | | `DEVORCH_PROMPTS_RAISE_TIMEOUT_MS` | `3000` | How long `devorch prompt raise` waits for the platform (250-30000); the prompt itself never waits. |
@@ -339,6 +341,8 @@ only when the feed shows it is re-armed (its `subscribed` acknowledgement, a new
 | `feedAgeMs` | Milliseconds since the last feed line for the run; null before the first. | no (diagnostic) |
 | `lastProbeAgeMs` | Milliseconds since the last probe settled; null before the first. | no (diagnostic) |
 | `probeOutcome` | The last probe's outcome: `match`, `mismatch`, `inconclusive` (a feed line raced it) or `failed`. | no (diagnostic) |
+| `hub` | The connection of the feed serving the watch: `{state, forMs, lastResyncAgeMs}`, `state` being `connected`, `connecting` or `reconnecting`; null before its first spawn. | no (diagnostic) |
+| `restoring` | Why the watch is restoring (see below), or null while it is served. | no (read `healthy` and `wake`) |
 
 A re-watch's `watch` reply adds:
 
@@ -351,6 +355,58 @@ A re-watch's `watch` reply adds:
 A stale flip during a re-watch's probe submits no hand-back wake: the reply itself reports `healthy` and
 `wake.effective`. The step skill's WAIT cross-check (`skills/step/SKILL.md`) uses `position`, `refreshed` and
 `wake.effective` with the existing `control`, `reasonCode`, `leaseHeld` and `instructionId`.
+
+### A watch that is restoring
+
+The mod follows each feed's connection from what the CLI already writes: a `devorch events` child is `connecting`
+from its spawn until its `ready` line, `connected` after `ready`, a `resync` (written after every reconnect) or a
+position line, and `reconnecting` from the first trouble line on its stderr (`hub unreachable`, `hub connection
+closed`, or a read's `...; retrying in Ns` back-off). A per-watch child counts as connected from its spawn. A feed
+with no trouble line for 90 s reads as connected again. `status` shows each shared child's connection under
+`events.children[].hub`.
+
+A watch is **restoring**, and its run unhealthy with the reason `watch restoring (<why>)`, when:
+
+- at rung 1 or 2, its feed has been reconnecting (or not yet connected) for more than 60 s
+  (`hub reconnecting 2m`, `hub not connected 1m`);
+- at rung 1 or 2, its shared child has had no live process for more than 60 s (`watch child down 1m`);
+- at rung 2, its feed has written nothing for 15 min since it entered rung 2 (`rung 2, feed silent 16m`): a child
+  that connects heals to rung 1 10 min after its `ready` line, and a dead process writes no reconnect line, so a
+  matching probe alone does not prove the feed delivers;
+- at rung 1 or 2, two position probes in a row failed (`position probe failing`);
+- at rung 3, its `run wait` polls have failed for more than 2 min (`rung 3, API unreachable 3m`).
+
+A connected rung-1 feed is never restoring, whatever its age. The wake policy is unchanged: `wake.effective`
+becomes `poll` under `auto` and `unavailable` under `push` (the skill reports and stops), and `wake.reason` names the
+reason. After a failed probe, or while the feed is reconnecting, the run is re-probed every 20 s instead of after 5 min
+of silence, so the view catches up soon after the API returns. Entering the state toasts
+`<slug> watch restoring (<why>); the wake falls back` and hands the wake back once; leaving it toasts
+`<slug> watch restored`.
+
+### After an API outage
+
+What happens when the API stops answering for a while and then comes back, with no `unwatch` or `watch` needed:
+
+1. **During the outage.** A running `devorch events` child stays up and retries (the hub's reconnect, and each
+   position read on a back-off capped at 30 s), writing trouble lines to stderr. A child started during the outage
+   (after a CLI update's exit 79, or a respawn) retries its first connect for as long as it takes instead of exiting 75,
+   unless `events.firstConnectWindowMs` bounds it. After 60 s the watch reads restoring (above): `wake.effective`
+   falls back, the mod toasts and hands the wake back once, and the run is re-probed every 20 s.
+2. **When the API returns.** The child connects (a new one writes `ready`, a running one writes `resync`), each
+   watched work item's questions are re-read, and the next 20 s probe reads the run's position from the server. A
+   position that moved during the outage is ingested before any wake decision, so a lease lapse or an answered blocker
+   on the current step wakes the session. The mod toasts `<slug> watch restored`.
+3. **If the child died anyway** (killed, or exited 75 inside a bounded first-connect window), the watch climbs to rung
+   2 and is restarted on a back-off; it heals to rung 1 10 min after the new child's `ready` line, never from the spawn
+   alone. A supervisor tick checks every shared child every 30 s: one left at rung 1 or 2 with no live process for
+   60 s (its restart parked) is retired, and its watches continue on rung-3 polls, which retry the live watch 10 min
+   later. `status` shows the gap as `events.children[].noProcMs`.
+4. **A watch the shared child lost** (refused, rejoin failed, not found) is re-armed once per hour: its preset is
+   dropped and added back 30 s later. A second loss within the hour, or a finished or archived target, unwatches it
+   with a toast as before.
+
+`events.firstConnectWindowMs: 0` restores the old first connect (3 attempts, then exit 75) if the unbounded retry
+ever needs rolling back.
 
 Put a setting in a DevOrch settings file, for example a team default in the committed `.devorch/settings.json`:
 

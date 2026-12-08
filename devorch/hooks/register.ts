@@ -2,7 +2,7 @@ import { atom, update } from 'claude-code'
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
 import {
-  EXIT, EventDispatcher, LineSplitter, SETTLE_MS, afterHealthyChild, cliSupports, clearsPendingWake, decideWake,
+  EventDispatcher, LineSplitter, SETTLE_MS, afterHealthyChild, cliSupports, clearsPendingWake, decideWake,
   answerFailureText, parseAnswerArgs, parseEnvelope, positionOf, wakeCommand, type LadderState, type PlatformEventEnvelope,
 } from './core.ts'
 import {
@@ -21,7 +21,7 @@ import {
   onWorkItemLine, planWatch, probeArgv, probeOutcome, underCap, watchKeyOf, workItemToastText, workItemWaitArgv,
   workItemWatchArgv, latestFor, unwatchReplyText, type ProbeOutcome, type StoppedWatch,
   installRoot, parsePointer, parseUpdateState, updateFiles, updateNotice, UPDATE_NOTICE_POLL_MS,
-  KNOWN_EXITS, canUseEvents, desiredPresets, eventsArgv, forgetUnwatched, isTerminal, lostToastText, lostWatchHint, notWatchedReply,
+  canUseEvents, desiredPresets, eventsArgv, forgetUnwatched, isTerminal, lostToastText, lostWatchHint, notWatchedReply,
   presetIdOf, presetsFilePath, presetsFileText, presetsSignature, recordUnwatched, restoreUnwatched,
   type PresetSource, type UnwatchReason, type UnwatchedEntry, type WatchOrigin,
   QUESTIONS_TIMEOUT_MS, WORK_ITEM_QUESTIONS_FEATURE, desiredSubscriptions, questionsArgv,
@@ -30,6 +30,11 @@ import {
   promptRaiseArgv, promptWithdrawArgv, promptWithdrawSessionArgv,
 } from './supervision.ts'
 import {
+  HealOnReady, RESTORING_TICK_MS, SUPERVISE_TICK_MS, hasTroubleLine, hubAfter, hubSpawned, hubTroubled, hubView, nextAfterExit, rearmVerdict,
+  restoringReason, retiredLadder, tickVerdict,
+  type HubSignal, type HubState,
+} from './supervise-core.ts'
+import {
   PromptTracker, RAISE_PROCESS_SLACK_MS, SESSION_PROMPT_FEATURE, WITHDRAW_TIMEOUT_MS, canonicalJson,
   envelopeInput, fromElicitation, fromNotification, fromPermissionRequest, fromPreToolUse, hashOf, newNonce,
   parsePromptsState, parseRaiseResult, promptGate, promptTarget, raiseMayHaveLanded, raiseRequest, raiseStdin, sessionIdFromTranscript,
@@ -37,7 +42,7 @@ import {
 } from './prompts.ts'
 import {
   POSITION_PROBE_TIMEOUT_MS, STALE_PROBE_MS, afterProbe, afterRearm, canRespawnFeed, classifyProbe, isConclusive, positionProbeArgv,
-  probeTrigger, rewatchFields, turnProbeDue, type ProbeWhy,
+  nextProbeDelayMs, probeTrigger, rewatchFields, turnProbeDue, type ProbeWhy,
 } from './probe.ts'
 import {
   INITIAL_BAND, bandReducer, parseEventsLine, type BandState, type LossReason,
@@ -176,6 +181,24 @@ type Run = {
   wakeWanted: WakeRequest | null
   itemWakePending: boolean
   readRunId: string | null
+  /** When a lost preset of this watch was last re-armed on the shared child (DEV-287 AC-15); null if never. */
+  rearmUsedAt: number | null
+  /** The watch's preset is held out of the presets file during a re-arm (line routing still finds the watch). */
+  rearmSuppressed: boolean
+  /** The pending add-back of a re-arm. */
+  rearmTimer: Timer | null
+  /** The connection of the run's own watch child (the per-watch path); null on the shared child, whose state is the
+   * child's, and before a spawn (DEV-287 phase 4). */
+  feedHub: HubState | null
+  /** Failed position probes in a row (DEV-287 phase 4): PROBE_FAILURES_REPORTED of them read as restoring. */
+  probeFailures: number
+  /** When the rung-3 polls started failing; null while they deliver (DEV-287 phase 4). */
+  pollFailingSince: number | null
+  /** The `watch restoring` toast was shown and its `restored` toast is still due. */
+  restoringToasted: boolean
+  /** When the watch entered its current rung (setLadder; DEV-287 phase 5: a rung-2 watch silent past RUNG2_SILENT_MS
+   * is restoring); null before its first rung change. */
+  rungSince: number | null
 }
 
 /** The fields every new watch starts with for the work-item features (questions, reactions, item wakes). */
@@ -184,6 +207,16 @@ function itemFields(): Pick<Run, 'questions' | 'questionsTimer' | 'questionsRead
     questions: INITIAL_QUESTIONS, questionsTimer: null, questionsReading: false, questionsAgain: false,
     reactions: null, wakeWanted: null, itemWakePending: false, readRunId: null,
   }
+}
+
+/** The fields every new watch starts with for the re-arm of a lost preset (DEV-287). */
+function rearmFields(): Pick<Run, 'rearmUsedAt' | 'rearmSuppressed' | 'rearmTimer'> {
+  return { rearmUsedAt: null, rearmSuppressed: false, rearmTimer: null }
+}
+
+/** The fields every new watch starts with for its feed's connection health (DEV-287 phase 4). */
+function restoringFields(): Pick<Run, 'feedHub' | 'probeFailures' | 'pollFailingSince' | 'restoringToasted' | 'rungSince'> {
+  return { feedHub: null, probeFailures: 0, pollFailingSince: null, restoringToasted: false, rungSince: null }
 }
 
 /** Who armed a watch (`manual` for anything saved before DEV-176 phase 4). */
@@ -217,6 +250,13 @@ type EventsChild = {
   writeRetry: Timer | null
   /** When a position probe last respawned this child (rate limit, STALE_PROBE_MS: it re-reads every preset). */
   probeRespawnAt: number | null
+  /** The running spawn's heal, armed by its first ready line (DEV-287 AC-13); null while no process runs. */
+  heal: HealOnReady | null
+  /** The child's connection as its output shows it (DEV-287 phase 4); null before the first spawn. */
+  hub: HubState | null
+  /** Since when the record has had no live process (its creation, or its last process's end); null while one runs.
+   * The supervisor tick retires a rung-1/2 record that stays so for PARK_MS (DEV-287 phase 5, AC-12). */
+  noProcSince: number | null
 }
 
 /** A work-item watch's display name: its slug (always known: from the key, the probe or a line). */
@@ -330,11 +370,28 @@ export const register: Register = (on, options) => {
 
   // ---- pure views over the state (no host calls) ----------------------------------------------------------------
 
+  /** The connection of the feed serving a watch: its base URL's shared child's, or its own child's (DEV-287 phase 4). */
+  function hubOf(run: Run): HubState | null {
+    if (run.viaEvents) return children.get(run.entry.baseUrl)?.hub ?? null
+    return run.feedHub
+  }
+
+  /** Why the watch is restoring right now, or null while it is served (supervise-core `restoringReason`). */
+  function restoringOf(run: Run): string | null {
+    return restoringReason({
+      rung: run.ladder.rung, hub: hubOf(run), probeFailures: probingOff === null ? run.probeFailures : 0,
+      pollFailingSince: run.pollFailingSince, now: now(),
+      noProcSince: run.viaEvents ? children.get(run.entry.baseUrl)?.noProcSince ?? null : null,
+      rungSince: run.rungSince, lastFeedLineAt: run.lastFeedLineAt,
+    })
+  }
+
   function healthOf(run: Run | null): { healthy: boolean; reason?: string } {
     return health({
       pollMode: settings.wakeMode === 'poll', cliOk: cli.ok, cliReason: cli.reason, stopHookArmed,
       wakeBroken: wakeHealth.wakeBroken, rung: run ? run.ladder.rung : null,
       feedStale: run ? run.positionProbe.stale : false,
+      restoring: run ? restoringOf(run) : null,
     })
   }
 
@@ -371,7 +428,16 @@ export const register: Register = (on, options) => {
       lastDecision: diag.decision ?? null,
       lastSubmit: diag.submit ?? null,
       // DEV-176: one events child per base URL, or why the session runs per-watch children; ended watches and why.
-      events: { children: [...children.values()].filter((c) => !c.stopped).map((c) => ({ baseUrl: c.baseUrl, rung: c.ladder.rung })), off: eventsOff },
+      // DEV-287 phase 4: each child's connection (connected, connecting or reconnecting, for how long, last resync).
+      events: {
+        children: [...children.values()].filter((c) => !c.stopped)
+          .map((c) => ({
+            baseUrl: c.baseUrl, rung: c.ladder.rung, hub: c.hub ? hubView(c.hub, now()) : null,
+            // DEV-287 phase 5: how long the record has had no live process (the supervisor tick retires it at PARK_MS).
+            noProcMs: c.noProcSince === null ? null : Math.max(0, now() - c.noProcSince),
+          })),
+        off: eventsOff,
+      },
       unwatched: unwatchedList.map((u) => ({ kind: u.kind, ...(u.kind === 'run' ? { runId: u.id } : { workItem: u.slug ?? u.id }), reason: u.reason, at: u.at })),
       runs: [...runs.values()]
         .filter((r) => !runId || r.key === runId)
@@ -382,6 +448,9 @@ export const register: Register = (on, options) => {
           ...runStatus({ runId: r.currentRunId ?? '', baseUrl: r.entry.baseUrl, pendingWake: r.pendingWake, latest: r.latest, ladder: r.ladder, claim: r.claim,
             liveness: { now: now(), lastFeedLineAt: r.lastFeedLineAt, probe: r.positionProbe } }),
           ...(r.currentRunId === null ? { runId: null } : {}),
+          // DEV-287 phase 4: the serving feed's connection and why the watch is restoring (null while it is served).
+          hub: ((h) => (h ? hubView(h, now()) : null))(hubOf(r)),
+          restoring: restoringOf(r),
           healthy: healthOf(r).healthy,
         })),
     }
@@ -401,6 +470,9 @@ export const register: Register = (on, options) => {
     const queue: string[] = []
     let pluginRoot = ''
     let dataDir = ''
+    /** Names this session's presets files in the shared data folder (DEV-287): its session id once hookEnv answers; a
+     * start-time stamp until then, so two sessions never share a file even without one. */
+    let sessionTag = now().toString(36)
     let modVersion = '0.0.0-dev'
     let wakeInFlight: string | null = null
     let logLines: string[] = []
@@ -817,13 +889,18 @@ export const register: Register = (on, options) => {
       return probeTrigger({ kind: run.entry.kind, rung: run.ladder.rung, features: cli.features, disabled: probingOff !== null || !cli.ok, stopped: run.stopped })
     }
 
-    /** (Re)arm the run's silence timer: STALE_PROBE_MS after the last feed line or probe, probe the server. Only the live
-     * Run of a run watch gets one; stop() cancels it. An ineligible run (rung 3 or 4 for now) just re-arms. */
+    /** (Re)arm the run's silence timer: STALE_PROBE_MS after the last feed line or probe, probe the server; only
+     * RETRY_PROBE_MS after a failed probe or while the run's feed is reconnecting (DEV-287 phase 4), so a run is re-read
+     * soon after the API returns. Only the live Run of a run watch gets one; stop() cancels it. An ineligible run (rung
+     * 3 or 4 for now) just re-arms. */
     function armProbeTimer(run: Run): void {
       run.probeTimer?.cancel()
       run.probeTimer = null
       if (run.stopped || run.entry.kind !== 'run' || probingOff !== null || runs.get(run.key) !== run) return
-      run.probeTimer = $.clock.after(STALE_PROBE_MS, () => {
+      const delayMs = probeEligible(run)
+        ? nextProbeDelayMs({ lastProbeFailed: run.probeFailures > 0, feedReconnecting: hubTroubled(hubOf(run), now()) })
+        : STALE_PROBE_MS
+      run.probeTimer = $.clock.after(delayMs, () => {
         run.probeTimer = null
         if (probeEligible(run)) void probeNow(run, 'silence')
         else armProbeTimer(run)
@@ -954,6 +1031,8 @@ export const register: Register = (on, options) => {
       }
       const r = afterProbe(run.positionProbe, c.outcome, { now: now(), feedRespawnAt: feedRespawnAt(run) })
       run.positionProbe = r.state
+      // DEV-287 phase 4: failed probes in a row are a restoring signal; any reading of the server clears it.
+      run.probeFailures = c.outcome === 'failed' ? run.probeFailures + 1 : 0
       if (isConclusive(c.outcome)) run.lastConclusiveProbeAt = r.state.at
       log(run.key, 'probe', { why: `${why} ${c.outcome}`, token: c.token, rttMs, ...(exitCode !== 0 ? { exitCode } : {}) })
       if (r.ingest && c.envelope) await onEnvelope(run, c.envelope, 'probe')
@@ -966,8 +1045,84 @@ export const register: Register = (on, options) => {
         // it submits no hand-back wake; the reply marks the run as reported unhealthy.
         if (why !== 'rewatch' && !rewatching.has(run.key)) checkHandBack(run)
       }
+      watchRestoring()
       armProbeTimer(run)
       return c.outcome
+    }
+
+    // ---- the feed's connection and the restoring state (DEV-287 phase 4): decisions in supervise-core.ts ------------
+
+    /** The restoring check's next pass, armed while any watch is restoring or might start to. */
+    let restoringTimer: Timer | null = null
+
+    /** A shared child's output said `signal`: update its connection state and act on a change. */
+    function childHub(child: EventsChild, signal: HubSignal): void {
+      if (!child.hub) return
+      const was = hubTroubled(child.hub, now())
+      child.hub = hubAfter(child.hub, signal, now())
+      hubChanged('events', attachedRuns(child), was, hubTroubled(child.hub, now()), child.baseUrl)
+    }
+
+    /** A run's own watch child's output said `signal`. */
+    function ownHub(run: Run, signal: HubSignal): void {
+      if (!run.feedHub) return
+      const was = hubTroubled(run.feedHub, now())
+      run.feedHub = hubAfter(run.feedHub, signal, now())
+      hubChanged(run.key, [run], was, hubTroubled(run.feedHub, now()), run.entry.baseUrl)
+    }
+
+    /** A feed started or stopped reconnecting: log it, re-probe its run watches soon (the steer's 15-30 s re-probe), and
+     * run the restoring check. */
+    function hubChanged(key: string, served: Run[], was: boolean, is: boolean, baseUrl: string): void {
+      if (was === is) {
+        if (is) watchRestoring()
+        return
+      }
+      log(key, 'hub', { why: `${is ? 'reconnecting' : 'connected'} ${baseUrl}` })
+      if (is) for (const r of served) armProbeTimer(r)
+      watchRestoring()
+    }
+
+    /** Whether a watch may be restoring soon: its feed is not connected, a probe failed, or its polls fail. */
+    function restoringPending(run: Run): boolean {
+      const h = hubOf(run)
+      return (h !== null && hubView(h, now()).state !== 'connected') || run.probeFailures > 0 || run.pollFailingSince !== null ||
+        run.ladder.rung === 2 || (run.viaEvents && (children.get(run.entry.baseUrl)?.noProcSince ?? null) !== null)
+    }
+
+    /**
+     * The restoring check (AC-3): health is computed on every status read, and this pass adds the edges. A watch that
+     * starts restoring toasts once and hands the wake back once (checkHandBack); one that is served again toasts once
+     * more. The pass re-arms every RESTORING_TICK_MS while any watch is restoring or may start to.
+     */
+    function watchRestoring(): void {
+      let pending = false
+      for (const run of [...runs.values()]) {
+        if (run.stopped) continue
+        const why = restoringOf(run)
+        if (why !== null && !run.restoringToasted) {
+          run.restoringToasted = true
+          log(run.key, 'restoring', { why })
+          $.ui.toast(runToastText(run.slug, `watch restoring (${why}); the wake falls back`))
+          redraw()
+          if (!rewatching.has(run.key)) checkHandBack(run)
+        } else if (why === null && run.restoringToasted) {
+          run.restoringToasted = false
+          log(run.key, 'restored')
+          $.ui.toast(runToastText(run.slug, 'watch restored'))
+          redraw()
+          checkHandBack(run)
+        }
+        if (why !== null || restoringPending(run)) pending = true
+      }
+      restoringTimer?.cancel()
+      restoringTimer = null
+      if (pending) {
+        restoringTimer = $.clock.after(RESTORING_TICK_MS, () => {
+          restoringTimer = null
+          watchRestoring()
+        })
+      }
     }
 
     // ---- one line from the CLI ---------------------------------------------------------------------------------
@@ -1094,6 +1249,7 @@ export const register: Register = (on, options) => {
       const before = run.ladder.rung
       run.ladder = ladder
       if (ladder.rung !== before) {
+        run.rungSince = now()
         log(run.key, 'rung', { rung: ladder.rung })
         if (ladder.rung >= 3) $.ui.toast(runToastText(run.slug, ladder.reason))
       }
@@ -1123,6 +1279,9 @@ export const register: Register = (on, options) => {
           const child = $.process.spawn({ argv })
           run.child = child
           log(run.key, 'spawn', { rung: run.ladder.rung })
+          // DEV-287 phase 4: a per-watch child writes no ready line, so it counts as connected from its spawn until a
+          // trouble line on its stderr says otherwise.
+          run.feedHub = hubAfter(hubSpawned(now(), run.feedHub), 'ready', now())
           // F1 (AC-11): a run's own child spawned after its view went stale is the feed re-armed.
           if (run.entry.kind === 'run') rearm(run, now(), 'spawn', true)
           const splitter = new LineSplitter()
@@ -1134,9 +1293,13 @@ export const register: Register = (on, options) => {
             }
             if (piece.value.stream !== 'stdout') {
               logStderr(run.key, piece.value.text)
+              if (hasTroubleLine(piece.value.text)) ownHub(run, 'trouble')
               continue
             }
-            for (const line of splitter.push(piece.value.text)) await onLine(run, line)
+            for (const line of splitter.push(piece.value.text)) {
+              ownHub(run, 'line')
+              await onLine(run, line)
+            }
           }
           for (const line of splitter.flush()) await onLine(run, line)
         } catch {
@@ -1195,6 +1358,7 @@ export const register: Register = (on, options) => {
         run.retryWatch = true
       })
       let failures = 0
+      run.pollFailingSince = null
       while (!run.stopped && run.ladder.rung === 3) {
         let exitCode = 75
         let stdout = ''
@@ -1220,9 +1384,15 @@ export const register: Register = (on, options) => {
         const outcome = afterPoll(exitCode, failures)
         if (outcome.kind === 'line') {
           failures = 0
+          // DEV-287 phase 4: a poll that answered ends a failing stretch (the restoring check sees it on its next pass).
+          run.pollFailingSince = null
           for (const line of new LineSplitter().push(stdout + '\n')) await onLine(run, line)
         } else if (outcome.kind === 'retry') {
           failures = outcome.failures
+          if (run.pollFailingSince === null) {
+            run.pollFailingSince = now()
+            watchRestoring()
+          }
           await $.clock.sleep(outcome.delayMs).catch(() => {})
         } else if (outcome.kind === 'offline') {
           setLadder(run, { rung: 4, restarts: run.ladder.restarts, reason: outcome.reason })
@@ -1262,7 +1432,8 @@ export const register: Register = (on, options) => {
      * with its watch's current token). Writes are chained, so the file always ends at the last set computed. The file
      * also lists each watched work item's question and lifecycle subscriptions (DEV-176 phase 4). */
     function writePresets(child: EventsChild, force = false): Promise<void> {
-      const sources = attachedRuns(child).map(presetSourceOf)
+      // A watch being re-armed is held out of the file (DEV-287 AC-15), so the add-back is a change the CLI applies.
+      const sources = attachedRuns(child).filter((r) => !r.rearmSuppressed).map(presetSourceOf)
       const specs = desiredPresets(sources)
       const subscriptions = desiredSubscriptions(sources)
       const sig = presetsSignature(specs, subscriptions)
@@ -1321,17 +1492,19 @@ export const register: Register = (on, options) => {
       const baseUrl = run.entry.baseUrl
       let child = children.get(baseUrl)
       if (child && !child.stopped) {
+        if (run.ladder.rung !== child.ladder.rung) run.rungSince = now()
         run.ladder = child.ladder
         void writePresets(child)
         redraw()
         return
       }
       child = {
-        baseUrl, file: presetsFilePath(dataDir, baseUrl), ladder: { rung: 1, restarts: 0, reason: 'watching' }, proc: null,
+        baseUrl, file: presetsFilePath(dataDir, baseUrl, sessionTag), ladder: { rung: 1, restarts: 0, reason: 'watching' }, proc: null,
         band: INITIAL_BAND, everReady: false, respawn: false, stopped: false, written: null, writing: Promise.resolve(),
-        writeFailures: 0, writeRetry: null, probeRespawnAt: null,
+        writeFailures: 0, writeRetry: null, probeRespawnAt: null, heal: null, hub: null, noProcSince: now(),
       }
       children.set(baseUrl, child)
+      if (run.ladder.rung !== child.ladder.rung) run.rungSince = now()
       run.ladder = child.ladder
       redraw()
       void superviseChild(child)
@@ -1362,14 +1535,24 @@ export const register: Register = (on, options) => {
         await untilClosed(child.baseUrl)
         if (child.stopped) return
         await writePresets(child, true)
-        const heal = $.clock.after(HEAL_MS, () => setChildLadder(child, afterHealthyChild(child.ladder)))
+        // The write is an await: a close, a fall back or an unwatch of the last watch may have stopped this record
+        // meanwhile, and spawning now would leave two children on one base URL (DEV-287 AC-14).
+        if (child.stopped) return
+        // The heal is armed by the child's first ready line (onEventsLine), not here: a child that never connects never
+        // heals the ladder, and one that is ready heals HEAL_MS later however this loop got here (DEV-287 AC-13).
+        const heal = new HealOnReady($.clock, () => setChildLadder(child, afterHealthyChild(child.ladder)), HEAL_MS)
+        child.heal = heal
         let code: number | null = null
         let unsupported = false
         child.band = INITIAL_BAND
         try {
           const proc = $.process.spawn({ argv: eventsArgv(exe, child.baseUrl, child.file, captureArg(cli.features, transcriptPath)) })
           child.proc = proc
+          child.noProcSince = null
           log('events', 'spawn', { rung: child.ladder.rung, why: child.baseUrl })
+          // DEV-287 phase 4: connecting until its ready line; its stderr back-off lines and resync lines move it.
+          child.hub = hubSpawned(now(), child.hub)
+          watchRestoring()
           const splitter = new LineSplitter()
           read: for (;;) {
             const piece = await proc.next()
@@ -1379,6 +1562,7 @@ export const register: Register = (on, options) => {
             }
             if (piece.value.stream !== 'stdout') {
               logStderr('events', piece.value.text)
+              if (hasTroubleLine(piece.value.text)) childHub(child, 'trouble')
               continue
             }
             for (const line of splitter.push(piece.value.text)) {
@@ -1393,8 +1577,10 @@ export const register: Register = (on, options) => {
         } catch {
           code = null // could not start, or killed
         } finally {
-          heal.cancel()
+          heal.ended()
+          if (child.heal === heal) child.heal = null
           child.proc = null
+          child.noProcSince = now()
           closing.delete(child)
         }
         if (child.stopped) return
@@ -1404,19 +1590,19 @@ export const register: Register = (on, options) => {
           continue
         }
         log('events', 'exit', { exitCode: code, rung: child.ladder.rung, why: child.baseUrl })
-        if (unsupported) return fallBack(child, 'the CLI events protocol is not 1')
-        if (code !== null && !KNOWN_EXITS.includes(code) && !child.everReady) return fallBack(child, `devorch events exited ${code} (usage)`)
-        const before = child.ladder
-        // An exit 0 the mod did not ask for (it only closes the file when no watch is left) is a death like any other.
-        setChildLadder(child, afterWatchExit(before, code === 0 ? EXIT.transport : code, now()))
-        if (isFreeUpdateRespawn(before, child.ladder, code)) {
+        // The exit sequencing is supervise-core's (DEV-287): fall back, free respawn, rung-2 backoff, or leave the loop.
+        const verdict = nextAfterExit({ ladder: child.ladder, code, unsupported, everReady: child.everReady, now: now() })
+        if (verdict.kind === 'fallback') return fallBack(child, verdict.why)
+        setChildLadder(child, verdict.ladder)
+        if (verdict.kind === 'free-respawn') {
           // DEV-167 A6 on the shared child: re-handshake, then respawn onto the new version with every preset.
           await handshake()
+          if (child.stopped) return
           if (!cli.ok) break
           if (!eventsUsable()) return fallBack(child, 'the updated CLI has no events')
           continue
         }
-        if (child.ladder.rung === 2) await $.clock.sleep(respawnDelayMs(child.ladder.restarts)).catch(() => {})
+        if (verdict.kind === 'respawn' && verdict.delayMs > 0) await $.clock.sleep(verdict.delayMs).catch(() => {})
       }
       if (child.stopped) return
       // Rung 3 or 4 (or no CLI): the shared child is gone; every watch it carried continues on today's per-watch path.
@@ -1467,7 +1653,47 @@ export const register: Register = (on, options) => {
       void writeFile(child, presetsFileText([], true))
       const proc = child.proc
       if (proc) $.clock.after(CLOSE_GRACE_MS, () => void proc.return(undefined).catch(() => {}))
+      // The file is this session's (DEV-287): once the child is gone, and no new child of this base URL took the file
+      // over, remove it, after every write queued on it, so the shared data folder does not collect closed files.
+      $.clock.after(CLOSE_GRACE_MS + 1_000, () => {
+        if (children.has(child.baseUrl)) return
+        const before = fileWrites.get(child.file) ?? Promise.resolve()
+        fileWrites.set(child.file, before.then(() => $.fs.remove(child.file)).catch(() => {}))
+      })
       log('events', 'close', { why: child.baseUrl })
+    }
+
+    // ---- the supervisor tick (DEV-287 phase 5, AC-12): decisions in supervise-core.ts --------------------------------
+
+    let superviseTimer: Timer | null = null
+
+    /** Every SUPERVISE_TICK_MS, independent of each child's supervise loop: retire a rung-1/2 record that has had no live
+     * process for PARK_MS, wherever its loop is parked. */
+    function superviseTick(): void {
+      for (const child of [...children.values()]) {
+        if (tickVerdict({ rung: child.ladder.rung, stopped: child.stopped, noProcSince: child.noProcSince, now: now() }) === 'retire') retireChild(child)
+      }
+    }
+
+    /** A parked record: stop it (its loop, if it resumes, sees `stopped` and spawns nothing) and move every watch it
+     * carried to rung-3 polls, which retry the watch child HEAL_MS later through a fresh record. */
+    function retireChild(child: EventsChild): void {
+      const served = attachedRuns(child)
+      child.stopped = true
+      if (children.get(child.baseUrl) === child) children.delete(child.baseUrl)
+      child.heal?.ended()
+      child.heal = null
+      child.writeRetry?.cancel()
+      child.writeRetry = null
+      const ladder = retiredLadder(child.ladder)
+      child.ladder = ladder
+      log('events', 'retire', { rung: 3, why: child.baseUrl })
+      for (const run of served) {
+        run.viaEvents = false
+        setLadder(run, ladder)
+        void pollLoop(run)
+      }
+      watchRestoring()
     }
 
     /** One line of a shared child: the band reducer decides; this routes its action to the watch that owns the preset. */
@@ -1480,10 +1706,14 @@ export const register: Register = (on, options) => {
       if (a.kind === 'ready') {
         if (!a.supported) return 'unsupported'
         child.everReady = true
+        child.heal?.ready(now())
+        childHub(child, 'ready')
         return 'ok'
       }
       if (a.kind === 'resync') {
         log('events', 'resync', { why: child.baseUrl })
+        // The CLI writes a resync after every (re)connect: the hub is back (DEV-287 phase 4).
+        childHub(child, 'resync')
         // Every question key re-reads, silently: what changed while the child was away is a new baseline (G-26). Each
         // work-item watch keeps its reaction state, so a position that moved while the child was away is reported.
         for (const w of attachedRuns(child)) {
@@ -1530,6 +1760,8 @@ export const register: Register = (on, options) => {
         return 'ok'
       }
       if (a.kind !== 'position' && a.kind !== 'lost') return 'ok'
+      // A position line is a read that succeeded: the child is delivering again (DEV-287 phase 4).
+      if (a.kind === 'position') childHub(child, 'line')
       // A preset no watch owns is a work item's current-run preset (capture and hooks only): its lines are not read.
       const owner = attachedRuns(child).find((w) => presetIdOf(w.entry) === a.sub)
       if (!owner) return 'ok'
@@ -1542,9 +1774,32 @@ export const register: Register = (on, options) => {
      * and reason and remember why, so a later claimed/handback says so (AC-10, DEV-188). */
     async function lose(run: Run, reason: LossReason): Promise<void> {
       if (run.stopped) return
+      // A refusal after an outage is not proof the target is gone: re-arm the preset once per hour before unwatching
+      // (DEV-287 AC-2, AC-15). A second loss inside the hour (a genuine not-found refuses again) unwatches as before.
+      const verdict = rearmVerdict({ reason, sharedChild: run.viaEvents, rearmUsedAt: run.rearmUsedAt, now: now() })
+      if (verdict.kind === 'rearm') return rearmPreset(run, reason, verdict.delayMs)
       $.ui.toast(lostToastText(run.slug, reason))
       log(run.key, 'lost', { why: reason })
       await unwatch(run.key, reason)
+    }
+
+    /** Re-arm a lost preset: drop it from the presets file now and add it back `delayMs` later, so the CLI joins it
+     * afresh (it diffs the file against the set it applied; a plain rewrite would change nothing). The watch keeps its
+     * reaction state and token, so the re-added preset reports only what moved meanwhile. */
+    function rearmPreset(run: Run, reason: LossReason, delayMs: number): void {
+      run.rearmUsedAt = now()
+      run.rearmSuppressed = true
+      log(run.key, 'rearm', { why: reason })
+      const child = children.get(run.entry.baseUrl)
+      if (child && !child.stopped) void writePresets(child)
+      run.rearmTimer?.cancel()
+      run.rearmTimer = $.clock.after(delayMs, () => {
+        run.rearmTimer = null
+        run.rearmSuppressed = false
+        if (run.stopped || !run.viaEvents) return
+        const live = children.get(run.entry.baseUrl)
+        if (live && !live.stopped) void writePresets(live)
+      })
     }
 
     /** Rung 4: no source; `healthy: false` hands the wake to the skill. Retries the handshake every 10 minutes. */
@@ -1644,7 +1899,7 @@ export const register: Register = (on, options) => {
         reportedHealthy: false, handedBack: false, firstSignal: [], sawFirst: false, retryWatch: false,
         slug: { kind: 'pending' }, slugLookup: null, step: null, lastEventAt: null, lastRttMs: null, respawn: false,
         lastFeedLineAt: null, positionProbe: NO_POSITION_PROBE, probeTimer: null, probeInFlight: null, probeRespawnAt: null, lastConclusiveProbeAt: null, wakeQueued: false,
-        viaEvents: false, ...itemFields(),
+        viaEvents: false, ...itemFields(), ...rearmFields(), ...restoringFields(),
       }
       runs.set(runId, run)
       unwatchedList = forgetUnwatched(unwatchedList, 'run', runId)
@@ -1698,7 +1953,7 @@ export const register: Register = (on, options) => {
         reportedHealthy: false, handedBack: false, firstSignal: [], sawFirst: false, retryWatch: false,
         slug: { kind: 'ok', slug: shown }, slugLookup: null, step: null, lastEventAt: null, lastRttMs: null, respawn: false,
         lastFeedLineAt: null, positionProbe: NO_POSITION_PROBE, probeTimer: null, probeInFlight: null, probeRespawnAt: null, lastConclusiveProbeAt: null, wakeQueued: false,
-        viaEvents: false, ...itemFields(),
+        viaEvents: false, ...itemFields(), ...rearmFields(), ...restoringFields(),
       }
       runs.set(run.key, run)
       unwatchedList = forgetUnwatched(unwatchedList, 'workItem', key)
@@ -1781,6 +2036,8 @@ export const register: Register = (on, options) => {
       run.questionsTimer?.cancel()
       run.probeTimer?.cancel() // unwatch and shutdown both stop here (AC-13)
       run.probeTimer = null
+      run.rearmTimer?.cancel()
+      run.rearmTimer = null
       signalFirst(run)
       try {
         await run.child?.return(undefined) // ends the loop, which kills the child
@@ -2073,6 +2330,10 @@ export const register: Register = (on, options) => {
       settingsPoll?.cancel()
       updatePoll?.cancel()
       settingsPending?.cancel()
+      restoringTimer?.cancel()
+      restoringTimer = null
+      superviseTimer?.cancel()
+      superviseTimer = null
       syncTimer(false)
       // The watches the mod armed itself end with the session, recorded as such (AC-7); a manual watch is restored
       // by the next session from $.state.
@@ -2184,6 +2445,7 @@ export const register: Register = (on, options) => {
         const env = await $.process.hookEnv()
         pluginRoot = env.CLAUDE_PLUGIN_ROOT ?? ''
         dataDir = env.CLAUDE_PLUGIN_DATA ?? ''
+        sessionTag = env.CLAUDE_CODE_SESSION_ID || sessionTag
         const manifest = pluginRoot ? await readText(`${pluginRoot}/.claude-plugin/plugin.json`) : null
         modVersion = manifest ? ((JSON.parse(manifest) as { version?: string }).version ?? modVersion) : modVersion
       } catch {
@@ -2265,6 +2527,7 @@ export const register: Register = (on, options) => {
       // The channel is known now (config get); the daily check may also finish while the session runs.
       await refreshUpdateNotice()
       updatePoll = $.clock.every(UPDATE_NOTICE_POLL_MS, () => void refreshUpdateNotice())
+      superviseTimer = $.clock.every(SUPERVISE_TICK_MS, superviseTick)
       // DEV-282 (AC-33, G-38): a fresh load holds no prompt, so whatever the previous load of this session left open
       // is withdrawn first; only then may this load raise (a session-wide withdraw must not catch a new prompt). The
       // withdraw runs in the background so the watch restore below never waits on the platform; raising stays off

@@ -921,18 +921,28 @@ export interface HealthInputs {
   rung: Rung | null
   /** The asked run's view is stale: the server moved while its feed stayed silent (DEV-279 AC-2). */
   feedStale?: boolean
+  /** Why the asked run's watch is restoring (supervise-core `restoringReason`: its feed reconnecting past the threshold,
+   * failed probes in a row, or rung-3 polls failing); null while it is served (DEV-287 AC-3). */
+  restoring?: string | null
+}
+
+/** The health reason of a watch that is restoring: wakePolicy turns it into poll (auto) or unavailable (push). */
+export function restoringHealthReason(why: string): string {
+  return `watch restoring (${why})`
 }
 
 /** The health reason of a run whose view is stale (DEV-279): wakePolicy turns it into poll (auto) or unavailable (push). */
 export const STALE_REASON = 'run view stale (server moved, feed silent)'
 
-/** healthy = handshake ok AND no Stop-hook host AND wake not broken AND (for a run) rung < 4 AND its view not stale.
+/** healthy = handshake ok AND no Stop-hook host AND wake not broken AND (for a run) rung < 4 AND its watch not
+ * restoring AND its view not stale.
  * Any false hands the wake to the skill's `ScheduleWakeup`. */
 export function health(i: HealthInputs): { healthy: boolean; reason?: string } {
   if (!i.cliOk) return { healthy: false, reason: i.cliReason }
   if (i.stopHookArmed) return { healthy: false, reason: 'Stop-hook host armed' }
   if (i.wakeBroken) return { healthy: false, reason: 'wake mechanism broken' }
   if (i.rung === 4) return { healthy: false, reason: 'run offline (rung 4)' }
+  if (i.restoring) return { healthy: false, reason: restoringHealthReason(i.restoring) }
   if (i.feedStale) return { healthy: false, reason: STALE_REASON }
   if (i.pollMode) return { healthy: false, reason: 'wakeMode poll: the skill owns the wake' }
   return { healthy: true }
@@ -1570,10 +1580,18 @@ export function eventsArgv(exe: string, baseUrl: string, presetsFile: string, ca
   return [exe, 'events', '--base-url', baseUrl, '--presets-file', presetsFile, '--surface', 'mod', ...(capture ? ['--capture', capture] : [])]
 }
 
-/** The presets file of a base URL in the plugin's data folder: one file per base URL, named from the URL. */
-export function presetsFilePath(dataDir: string, baseUrl: string): string {
+/**
+ * The presets file of a base URL in the plugin's data folder, one per base URL and session. The data folder is the
+ * plugin's, shared by every Claude Code session on the machine, so the file is named from the URL and this session
+ * (`session`, the session id; DEV-287): with one file per URL, two sessions watching the same API rewrote each other's
+ * presets (each child then followed the other session's runs and went silent on its own) and one session closing its
+ * child wrote `closed` and ended the other's (an exit 0 it did not ask for, rung 2). An empty `session` keeps the
+ * URL-only name.
+ */
+export function presetsFilePath(dataDir: string, baseUrl: string, session = ''): string {
   const name = baseUrl.toLowerCase().replace(/^https?:\/\//, '').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80)
-  return `${dataDir.replace(/[\\/]+$/, '')}/events-${name || 'default'}.json`
+  const tag = session.toLowerCase().replace(/[^a-z0-9]+/g, '').slice(0, 12)
+  return `${dataDir.replace(/[\\/]+$/, '')}/events-${name || 'default'}${tag ? `-${tag}` : ''}.json`
 }
 
 export type PresetKind = typeof RUN_POSITION | typeof WORK_ITEM_POSITION

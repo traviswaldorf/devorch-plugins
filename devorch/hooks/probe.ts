@@ -20,6 +20,16 @@ export const POSITION_PROBE_TIMEOUT_MS = 10_000
  * (DEC-3). A constant, not a setting. */
 export const STALE_PROBE_MS = 300_000
 
+/** The silence timer's delay after a failed probe or while the run's feed is reconnecting (DEV-287, the person's steer
+ * on B1): the run is re-probed this often until a probe reads the server, instead of waiting STALE_PROBE_MS. */
+export const RETRY_PROBE_MS = 20_000
+
+/** The next silence probe's delay: RETRY_PROBE_MS after a failed probe or while the feed is reconnecting, else
+ * STALE_PROBE_MS. */
+export function nextProbeDelayMs(i: { lastProbeFailed: boolean; feedReconnecting: boolean }): number {
+  return i.lastProbeFailed || i.feedReconnecting ? RETRY_PROBE_MS : STALE_PROBE_MS
+}
+
 /** What started a probe: the silence timer, a re-watch of a watched run (AC-3) or the end of a main-loop turn (AC-14). */
 export type ProbeWhy = 'silence' | 'rewatch' | 'turn-end'
 
