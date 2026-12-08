@@ -14,6 +14,10 @@ import {
   type LadderState, type PlatformEventEnvelope, type Rung, type RunPositionData,
 } from './core.ts'
 import type { SlugState, ViewToggles } from './status-compose.ts'
+import {
+  DEFAULT_PROMPT_SETTINGS, WITHDRAW_REASONS, isSessionId, isTaskId, promptSettingsFrom,
+  type PromptSettings, type WithdrawReason,
+} from './prompts.ts'
 
 // ---- the CLI's argv language (R12: the one knowledge coupling between mod and CLI) --------------------------
 
@@ -36,6 +40,10 @@ export const CLI_OPTIONS = {
   'work-item questions': ['--json', '--base-url'],
   // --stdin-body ({text, note} on stdin) needs the CLI's blocker-answer-note feature.
   'blocker answer': ['--stdin', '--stdin-body', '--json', '--base-url'],
+  // DEV-282: forwarded session prompts, behind the CLI's session-prompt feature. The raise request goes on stdin only.
+  'prompt raise': ['--stdin', '--json', '--base-url'],
+  'prompt wait': ['--since', '--seconds', '--json', '--base-url'],
+  'prompt withdraw': ['--session', '--reason', '--json', '--base-url'],
   // DEV-168 AC-19: the handshake passes the settings layers too, so version reports the transport the child uses.
   version: ['--json', '--settings-from', '--plugin-option'],
   'config get': ['--json', '--settings-from', '--plugin-option'],
@@ -134,6 +142,41 @@ export function answerStdin(text: string, note: string | null): { body: boolean;
   return note === null ? { body: false, stdin: text } : { body: true, stdin: JSON.stringify({ text, note }) }
 }
 
+// ---- forwarded session prompts (DEV-282 phase 7): argv carries ids, a URL and an enum, never prompt text --------
+
+/** `devorch prompt raise --stdin --json --base-url <url>`: the whole request (payload included) goes on stdin. */
+export function promptRaiseArgv(exe: string, baseUrl: string): string[] {
+  if (!isBaseUrl(baseUrl)) throw new Error('invalid base URL')
+  return [exe, 'prompt', 'raise', '--stdin', '--json', '--base-url', baseUrl]
+}
+
+/** `devorch prompt wait <taskId> [--since <token>] [--seconds <n>] --json --base-url <url>` (answer-back phases; built
+ * and contract-tested here so the argv language is pinned before anything holds a hook on it). */
+export function promptWaitArgv(exe: string, taskId: string, baseUrl: string, since: string | null = null, seconds: number | null = null): string[] {
+  if (!isTaskId(taskId)) throw new Error('not a task id')
+  if (!isBaseUrl(baseUrl)) throw new Error('invalid base URL')
+  if (since !== null && !/^[A-Za-z0-9._:-]{1,64}$/.test(since)) throw new Error('invalid since token')
+  return [exe, 'prompt', 'wait', taskId, ...(since ? ['--since', since] : []),
+    ...(seconds !== null ? ['--seconds', String(clampInt(seconds, 1, 86_400, 25))] : []), '--json', '--base-url', baseUrl]
+}
+
+/** `devorch prompt withdraw <taskId> --reason <reason> --json --base-url <url>`. */
+export function promptWithdrawArgv(exe: string, taskId: string, reason: WithdrawReason, baseUrl: string): string[] {
+  if (!isTaskId(taskId)) throw new Error('not a task id')
+  if (!isBaseUrl(baseUrl)) throw new Error('invalid base URL')
+  if (!(WITHDRAW_REASONS as readonly string[]).includes(reason)) throw new Error('invalid reason')
+  return [exe, 'prompt', 'withdraw', taskId, '--reason', reason, '--json', '--base-url', baseUrl]
+}
+
+/** `devorch prompt withdraw --session <sessionId> --reason <reason> --json --base-url <url>`: every open prompt this
+ * user raised in the Claude session (session.start after a reload, session.end). */
+export function promptWithdrawSessionArgv(exe: string, sessionId: string, reason: WithdrawReason, baseUrl: string): string[] {
+  if (!isSessionId(sessionId) || sessionId.startsWith('-')) throw new Error('invalid session id')
+  if (!isBaseUrl(baseUrl)) throw new Error('invalid base URL')
+  if (!(WITHDRAW_REASONS as readonly string[]).includes(reason)) throw new Error('invalid reason')
+  return [exe, 'prompt', 'withdraw', '--session', sessionId, '--reason', reason, '--json', '--base-url', baseUrl]
+}
+
 /**
  * `devorch version --json`, with the same settings layers as `config get` (`--settings-from <projectDir>` and the plugin
  * options) when `projectDir` is given, so the `watchTransport` / `hub` it reports are resolved exactly as the
@@ -149,7 +192,7 @@ export function versionArgv(exe: string, projectDir?: string, options?: Record<s
 /** The command (`run watch`, `version`, ...) and the options an argv uses, for the contract test. */
 export function optionsOf(argv: readonly string[]): { command: string; options: string[] } {
   const words = argv.slice(1)
-  const grouped = ['run', 'blocker', 'mcp', 'config', 'work-item']
+  const grouped = ['run', 'blocker', 'mcp', 'config', 'work-item', 'prompt']
   const command = grouped.includes(words[0] ?? '') ? `${words[0]} ${words[1]}` : (words[0] ?? '')
   return { command, options: words.filter((w) => w.startsWith('--')) }
 }
@@ -1002,6 +1045,9 @@ export interface Settings {
   /** `events.enabled` (DEV-176): hear changes through one shared `devorch events` child per base URL when the CLI
    * offers it; false keeps today's per-watch children. True when the view has no such key. */
   eventsEnabled: boolean
+  /** `prompts.forward`, `prompts.kinds`, `prompts.raiseTimeoutMs` (DEV-282): forwarding is off when the view has no
+   * such keys (an older CLI). */
+  prompts: PromptSettings
   /** Where each value came from, as the CLI names it (`.devorch/settings.json`, `env (DEVORCH_WAKE_MODE)`, ...). */
   origins: Record<string, string>
   root: string | null
@@ -1017,7 +1063,7 @@ export interface Settings {
 /** Before the first resolve: nothing is known yet (the status reports `unresolved`; no watch starts without a base). */
 export const UNRESOLVED: Settings = {
   apiBase: null, wakeMode: 'auto', fallbackWakeupSeconds: FALLBACK_WAKEUP_DEFAULT, longPollSeconds: WAIT_SECONDS, watchTransport: null,
-  updateChannel: 'latest', autoWatch: true, wakeOnAnswer: true, wakeOnRun: true, eventsEnabled: true, origins: {}, root: null, files: [], warnings: [], errors: [], resolved: false,
+  updateChannel: 'latest', autoWatch: true, wakeOnAnswer: true, wakeOnRun: true, eventsEnabled: true, prompts: DEFAULT_PROMPT_SETTINGS, origins: {}, root: null, files: [], warnings: [], errors: [], resolved: false,
 }
 
 /** The view's values as the mod's settings. Values are validated defensively (the CLI already typed them). */
@@ -1044,6 +1090,7 @@ export function settingsFromView(view: ConfigView): Settings {
     wakeOnAnswer: get(VIEW_KEYS.wakeOnAnswer)?.value !== false,
     wakeOnRun: get(VIEW_KEYS.wakeOnRun)?.value !== false,
     eventsEnabled: get(VIEW_KEYS.eventsEnabled)?.value !== false,
+    prompts: promptSettingsFrom((key) => get(key)?.value),
     origins,
     root: view.root ?? null,
     files: view.files.map((f) => f.path).filter(nonEmpty),

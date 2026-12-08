@@ -27,7 +27,14 @@ import {
   QUESTIONS_TIMEOUT_MS, WORK_ITEM_QUESTIONS_FEATURE, desiredSubscriptions, questionsArgv,
   PRESETS_REPORT_AFTER, presetsRetryDelayMs, presetsWriteToastText,
   AUTO_WATCH_TOOLS, unwatchedByUser, workItemOfToolCall, type PositionProbeOutcome,
+  promptRaiseArgv, promptWithdrawArgv, promptWithdrawSessionArgv,
 } from './supervision.ts'
+import {
+  PromptTracker, RAISE_PROCESS_SLACK_MS, SESSION_PROMPT_FEATURE, WITHDRAW_TIMEOUT_MS, canonicalJson,
+  envelopeInput, fromElicitation, fromNotification, fromPermissionRequest, fromPreToolUse, hashOf, newNonce,
+  parsePromptsState, parseRaiseResult, promptGate, promptTarget, raiseMayHaveLanded, raiseRequest, raiseStdin, sessionIdFromTranscript,
+  sessionIdOf, withRaise, type DetectedPrompt, type PromptsState, type Withdrawal, type WithdrawReason,
+} from './prompts.ts'
 import {
   POSITION_PROBE_TIMEOUT_MS, STALE_PROBE_MS, afterProbe, afterRearm, canRespawnFeed, classifyProbe, isConclusive, positionProbeArgv,
   probeTrigger, rewatchFields, turnProbeDue, type ProbeWhy,
@@ -251,6 +258,14 @@ type Ops = {
   shutdown: () => Promise<void>
   /** Restart every running watch child so it picks up the new transcript path (DEV-172). */
   respawnWatches: () => void
+  /** DEV-282: gate a detected host prompt and, when it passes, raise it in the background (never awaited). */
+  raisePrompt: (p: DetectedPrompt) => void
+  /** DEV-282: send these withdraws in the background (detached, never awaited by a hook). */
+  withdrawPrompts: (list: readonly Withdrawal[]) => void
+  /** DEV-282: withdraw every prompt this Claude session raised (session end), in the background (never awaited). */
+  withdrawSession: (reason: WithdrawReason) => void
+  /** DEV-282: the Claude session switched within this load: withdraw what the previous one raised, in the background. */
+  promptSessionChanged: (previous: string) => void
 }
 
 export const register: Register = (on, options) => {
@@ -293,6 +308,14 @@ export const register: Register = (on, options) => {
   let handshakeRttMs: number | null = null
   /** The band's right-edge new-version notice (`updateNotice`), refreshed from the install root's files. */
   let updateNoticeText: string | null = null
+  /** DEV-282: the prompts this load forwarded. The nonce is per load, so keys never repeat across reloads (AC-33). */
+  const prompts = new PromptTracker(newNonce(Math.random, Date.now()))
+  /** The Claude session id, from the first classic event that carries one (PreToolUse in a module does not, H7). */
+  let promptSessionId: string | null = null
+  /** What `$.state` devorch/prompts holds: the session and base URLs this load (or the last one) raised prompts on. */
+  let promptsState: PromptsState | null = null
+  /** Set once session.start withdrew what an earlier load left open; nothing is raised before (AC-33). */
+  let promptsReady = false
   /** Run ids a run watch announced as finished (finishRun, its one writer), newest last, at most MAX_ANNOUNCED: a work
    * item's terminal line arriving after that watch ended is the run watch's, not a second toast (DEC-3). */
   let announcedTerminals: string[] = []
@@ -1913,6 +1936,136 @@ export const register: Register = (on, options) => {
       }
     }
 
+    // ---- forwarded session prompts (DEV-282 phase 7): forward-only, never holding a hook ---------------------------
+    //
+    // A hook calls raisePrompt / withdrawPrompts and returns the host's own result at once; the children run on this
+    // closure's `$` in the background. The prompt text reaches only the raise child's stdin; the log gets the kind,
+    // the exit code and nothing else (AC-35).
+
+    function raisePrompt(p: DetectedPrompt): void {
+      if (!promptsReady) return
+      const sessionId = promptSessionId ?? sessionIdFromTranscript(transcriptPath)
+      const target = promptTarget([...runs.values()].map((r) => ({
+        kind: r.entry.kind,
+        key: r.entry.kind === 'run' ? r.entry.runId : (r.workItemId ?? r.entry.key),
+        currentRunId: r.currentRunId,
+        baseUrl: r.entry.baseUrl,
+        addedAt: r.entry.addedAt,
+      })))
+      const gate = promptGate({ attached: target !== null, features: cli.features, settings: settings.prompts, kind: p.kind, sessionKnown: sessionId !== null })
+      const exe = cli.exe
+      if (!gate.forward || target === null || sessionId === null || !exe) return
+      // Keyed by the session it is raised in, so a later session switch withdraws exactly its own prompts.
+      const begun = prompts.begin(p, target.baseUrl, sessionId)
+      if (begun.action === 'skip') {
+        log('-', 'prompt-skip', { why: `${p.kind} ${begun.why}` })
+        return
+      }
+      const key = begun.entry.key
+      let argv: string[]
+      try {
+        argv = promptRaiseArgv(exe, target.baseUrl)
+      } catch {
+        prompts.raiseFailed(key)
+        return
+      }
+      const stdin = raiseStdin(raiseRequest(p, key, sessionId, target))
+      notePromptSession(sessionId, target.baseUrl)
+      log('-', 'prompt-raise', { why: p.kind })
+      // A raise the CLI gave up on (exit 69, or no exit) may still have been stored by the server: retry it once (the
+      // raise is idempotent on session and key and answers with the stored task id), so the prompt's own withdraw
+      // triggers can close it. If the retry fails too, the session-wide withdraw (session end, reload) still names
+      // this session, and the informational TTL is the backstop.
+      const attempt = (retry: boolean): void => {
+        const failed = (exitCode: number | null): void => {
+          if (!retry && raiseMayHaveLanded(exitCode)) {
+            log('-', 'prompt-raise-retry', { why: p.kind, exitCode })
+            attempt(true)
+            return
+          }
+          prompts.raiseFailed(key)
+        }
+        try {
+          void $.process.run(argv, { stdin, timeoutMs: settings.prompts.raiseTimeoutMs + RAISE_PROCESS_SLACK_MS }).then(
+            (r) => {
+              const taskId = r.exitCode === 0 ? parseRaiseResult(r.stdout) : null
+              log('-', taskId ? 'prompt-raised' : 'prompt-raise-failed', { why: p.kind, exitCode: r.exitCode })
+              if (taskId === null) return failed(r.exitCode)
+              const late = prompts.raised(key, taskId)
+              if (late) withdrawPrompts([late])
+            },
+            () => {
+              log('-', 'prompt-raise-failed', { why: p.kind, exitCode: null })
+              failed(null)
+            },
+          )
+        } catch {
+          prompts.raiseFailed(key)
+        }
+      }
+      attempt(false)
+    }
+
+    function withdrawPrompts(list: readonly Withdrawal[]): void {
+      const exe = cli.exe
+      if (!exe) return
+      for (const w of list) {
+        let argv: string[]
+        try {
+          argv = promptWithdrawArgv(exe, w.taskId, w.reason, w.baseUrl)
+        } catch {
+          continue
+        }
+        log('-', 'prompt-withdraw', { why: w.reason })
+        try {
+          void $.process.run(argv, { timeoutMs: WITHDRAW_TIMEOUT_MS }).then(
+            (r) => log('-', 'prompt-withdrawn', { why: w.reason, exitCode: r.exitCode }),
+            () => log('-', 'prompt-withdraw-failed', { why: w.reason, exitCode: null }),
+          )
+        } catch {
+          log('-', 'prompt-withdraw-failed', { why: w.reason, exitCode: null })
+        }
+      }
+    }
+
+    /** The Claude session switched within this load (/clear, /resume): the previous session's prompts are gone. Its
+     * tracked prompts are withdrawn by task, and anything the tracker lost (a raise it gave up on) by session. Both run
+     * in the background; prompts of the new session carry its own id, so the session-wide withdraw cannot catch them. */
+    function promptSessionChanged(previous: string): void {
+      withdrawPrompts(prompts.sessionChanged(previous))
+      if (promptsState?.sessionId === previous) void withdrawSession('session_end', promptsState)
+    }
+
+    /**
+     * Withdraw by session on every base URL the state names (one child each), in the background: neither session end
+     * nor the startup path waits for the platform (AC-7). Resolves when the children end or time out (the startup path
+     * uses that to hold new raises until a reload's withdraw has landed).
+     */
+    function withdrawSession(reason: WithdrawReason, state: PromptsState | null = promptsState): Promise<void> {
+      return withdrawSessionChildren(reason, state).catch(() => {})
+    }
+
+    async function withdrawSessionChildren(reason: WithdrawReason, state: PromptsState | null): Promise<void> {
+      const exe = cli.exe
+      if (!exe || !state || !cli.features.includes(SESSION_PROMPT_FEATURE)) return
+      await Promise.all(state.baseUrls.map(async (baseUrl) => {
+        try {
+          const r = await $.process.run(promptWithdrawSessionArgv(exe, state.sessionId, reason, baseUrl), { timeoutMs: WITHDRAW_TIMEOUT_MS })
+          log('-', 'prompt-withdraw-session', { why: reason, exitCode: r.exitCode })
+        } catch {
+          log('-', 'prompt-withdraw-session', { why: reason, exitCode: null })
+        }
+      }))
+    }
+
+    /** Remember (in `$.state`) that this session raised prompts on `baseUrl`, so a reload withdraws what it left open. */
+    function notePromptSession(sessionId: string, baseUrl: string): void {
+      const nextState = withRaise(promptsState, sessionId, baseUrl)
+      if (nextState === promptsState) return
+      promptsState = nextState
+      void $.state.set({ plugin: 'devorch', key: 'prompts' }, nextState).catch(() => {})
+    }
+
     async function shutdown(): Promise<void> {
       settingsPoll?.cancel()
       updatePoll?.cancel()
@@ -2018,7 +2171,7 @@ export const register: Register = (on, options) => {
 
     ops = {
       watch, watchWorkItem, autoAttach, autoWatchSlug, probe, ensureCli, unwatch, firstSignal, evaluateAll, answer, claim, mainTurnStarted, setToggle, redraw,
-      shutdown, respawnWatches, rewatch, probeAfterTurn,
+      shutdown, respawnWatches, rewatch, probeAfterTurn, raisePrompt, withdrawPrompts, withdrawSession, promptSessionChanged,
     }
 
     let settingsPoll: Timer | null = null
@@ -2109,6 +2262,26 @@ export const register: Register = (on, options) => {
       // The channel is known now (config get); the daily check may also finish while the session runs.
       await refreshUpdateNotice()
       updatePoll = $.clock.every(UPDATE_NOTICE_POLL_MS, () => void refreshUpdateNotice())
+      // DEV-282 (AC-33, G-38): a fresh load holds no prompt, so whatever the previous load of this session left open
+      // is withdrawn first; only then may this load raise (a session-wide withdraw must not catch a new prompt). The
+      // withdraw runs in the background so the watch restore below never waits on the platform; raising stays off
+      // (prompts stay local) until it lands or times out. `$.state` is the host's for this session (it survives a hot
+      // reload, it is not machine-wide), so `left` names this Claude process's own session only.
+      let left: PromptsState | null = null
+      try {
+        left = parsePromptsState((await $.state.get({ plugin: 'devorch', key: 'prompts' })).value)
+      } catch {
+        // the phase 4 informational TTL expires anything left open
+      }
+      if (left) {
+        void withdrawSession('reload', left).then(async () => {
+          if (promptsState === null) await $.state.set({ plugin: 'devorch', key: 'prompts' }, null).catch(() => {})
+        }).finally(() => {
+          promptsReady = true
+        })
+      } else {
+        promptsReady = true
+      }
       const held = await $.state.get({ plugin: 'devorch', key: 'watched' }).catch(() => ({ value: undefined }))
       // No --since on restore: the session lost `latest` with the reload, so it needs the current position now,
       // not the next change (a parked run would otherwise leave the restored watch with nothing to wake on).
@@ -2139,6 +2312,7 @@ export const register: Register = (on, options) => {
   on('classic.SessionStart', async (_$, e, next) => {
     const result = await next(e)
     try {
+      learnSessionId(e)
       const path = transcriptPathOf(e)
       if (path !== null && path !== transcriptPath) {
         const before = transcriptPath
@@ -2152,6 +2326,15 @@ export const register: Register = (on, options) => {
   })
 
   on('session.end', async ($, e, next) => {
+    try {
+      // DEV-282: every forwarded prompt goes with the session (one withdraw by session; none if nothing was raised).
+      // In the background: shutdown never waits on the platform (AC-7).
+      learnSessionId(e)
+      prompts.closeAll()
+      ops?.withdrawSession('session_end')
+    } catch {
+      // the phase 4 informational TTL expires anything left open
+    }
     await ops?.shutdown()
     return next(e)
   })
@@ -2164,6 +2347,12 @@ export const register: Register = (on, options) => {
       // The woken step skill (or the person's own prompt) is running: the pending wake is consumed (C3, X5).
       ops?.mainTurnStarted()
       ops?.redraw() // the idle glyph gives way to the state glyph (AC-5)
+      // DEV-282: the person typed, so a waiting notice (idle_prompt) or any other main-loop prompt is gone.
+      try {
+        forwardWithdrawals(prompts.mainTurnStarted())
+      } catch {
+        // prompt code never throws into the host's turn tracking
+      }
     }
     return next(e)
   })
@@ -2179,6 +2368,147 @@ export const register: Register = (on, options) => {
         ops?.evaluateAll()
         ops?.probeAfterTurn()
       })
+    }
+    // DEV-282 (AC-34): the loop's turn ended, so its prompts are gone (aborted, or answered and run to the end).
+    try {
+      forwardWithdrawals(prompts.turnEnded(e.agentId ?? null, e.isAborted === true))
+    } catch {
+      // prompt code never throws into the host's turn tracking
+    }
+    return next(e)
+  })
+
+  // ---- forwarded session prompts (DEV-282 phase 7): detect, forward inform-only, withdraw -----------------------
+  //
+  // Every hook here returns the host's own result (next(e)) unchanged and never waits on a devorch child (AC-36, AC-7):
+  // raisePrompt and withdrawPrompts only start background children. Nothing in these hooks can throw into the host.
+
+  /** The Claude session id from any classic event (or session.end) that carries one (H7: not PreToolUse). The latest
+   * one wins: a /clear or /resume inside one load switches the session, and the previous session's prompts go. */
+  function learnSessionId(e: unknown): void {
+    const id = sessionIdOf(e)
+    if (id === null || id === promptSessionId) return
+    const previous = promptSessionId
+    promptSessionId = id
+    if (previous !== null) ops?.promptSessionChanged(previous)
+  }
+
+  /** A detected host prompt: note it for the notice dedupe, then let the gate decide whether to raise it. */
+  function forwardPrompt(p: DetectedPrompt | null): void {
+    if (p === null) return
+    prompts.noteDetected(p)
+    ops?.raisePrompt(p)
+  }
+
+  function forwardWithdrawals(list: Withdrawal[]): void {
+    if (list.length > 0) ops?.withdrawPrompts(list)
+  }
+
+  // Permission: only a request no lower hook or rule decided is a prompt for the person (TQ-15, H5, H6, AC-38).
+  on('classic.PermissionRequest', async ($, e, next) => {
+    const result = await next(e)
+    try {
+      learnSessionId(e)
+      const decided = typeof result === 'object' && result !== null && (result as { decision?: unknown }).decision !== undefined
+      if (!decided) forwardPrompt(fromPermissionRequest(e))
+    } catch {
+      // the local dialog is unaffected
+    }
+    return result
+  })
+
+  // AskUserQuestion and plan approval: the tool's own dialog follows this hook. In a hooks module the event is the
+  // tool.call envelope with no session_id (H7), so the session id comes from the other events.
+  // Literal names (PRE_TOOL_USE_TOOLS), so the host sees the matcher statically; fromPreToolUse checks them again.
+  on('classic.PreToolUse', { tool: ['AskUserQuestion', 'ExitPlanMode'] }, async ($, e, next) => {
+    try {
+      forwardPrompt(fromPreToolUse(e))
+    } catch {
+      // the local dialog is unaffected
+    }
+    return next(e)
+  })
+
+  on('classic.Notification', async ($, e, next) => {
+    try {
+      learnSessionId(e)
+      forwardPrompt(fromNotification(e))
+    } catch {
+      // a notification is only ever observed
+    }
+    return next(e)
+  })
+
+  // Elicitation is observe-only (DEC-3, TQ-13): the mod could only decline it, so it forwards a notice-like prompt.
+  on('classic.Elicitation', async ($, e, next) => {
+    try {
+      learnSessionId(e)
+      forwardPrompt(fromElicitation(e))
+    } catch {
+      // the local dialog is unaffected
+    }
+    return next(e)
+  })
+
+  on('classic.ElicitationResult', async ($, e, next) => {
+    try {
+      learnSessionId(e)
+      const agent = (e as { agent_id?: unknown }).agent_id
+      forwardWithdrawals(prompts.elicitationAnswered(typeof agent === 'string' && agent ? agent : null))
+    } catch {
+      // observed only
+    }
+    return next(e)
+  })
+
+  // A tool starting to run means its prompt was answered in the terminal (allowed, or the question / plan dialog
+  // answered): withdraw it now rather than at completion, so a long tool never leaves it open (AC-34). Matched by
+  // tool, input hash and agent for a permission (H8), by tool_use_id for a question or plan. Costs nothing while no
+  // prompt is open.
+  on('tool.run', ($, e, next) => {
+    try {
+      if (prompts.hasOpen()) {
+        const raw = e as unknown as { tool?: unknown; tool_use_id?: unknown; agentId?: unknown }
+        if (typeof raw.tool === 'string') {
+          forwardWithdrawals(prompts.toolRan(
+            raw.tool, () => hashOf(canonicalJson(envelopeInput(e))),
+            typeof raw.agentId === 'string' && raw.agentId ? raw.agentId : null,
+            typeof raw.tool_use_id === 'string' && raw.tool_use_id ? raw.tool_use_id : null))
+        }
+      }
+    } catch {
+      // the tool runs whatever happens here
+    }
+    return next(e)
+  })
+
+  on('turn.abort', ($, e, next) => {
+    try {
+      forwardWithdrawals(prompts.everything('aborted'))
+    } catch {
+      // the abort proceeds
+    }
+    return next(e)
+  })
+
+  // Esc / Ctrl+C, or a permission denied in the terminal (which is a local answer).
+  on('classic.Interrupt', async ($, e, next) => {
+    try {
+      learnSessionId(e)
+      const reason = (e as { reason?: unknown }).reason === 'permission_denied' ? 'answered_locally' : 'aborted'
+      forwardWithdrawals(prompts.everything(reason))
+    } catch {
+      // observed only
+    }
+    return next(e)
+  })
+
+  on('classic.Stop', async ($, e, next) => {
+    try {
+      learnSessionId(e)
+      forwardWithdrawals(prompts.withdraw((p) => p.agentId === null, 'stop'))
+    } catch {
+      // observed only
     }
     return next(e)
   })

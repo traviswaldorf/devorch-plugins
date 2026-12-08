@@ -226,6 +226,29 @@ off (it exits 79 and is respawned with `--since`).
 The companion tool takes `watch {workItem}` / `unwatch {workItem}` for the same watches; the step skill's
 `watch {runId}` arms the run watch that drives its wakes. Watch state saved by an older mod restores as run watches.
 
+### Forwarding prompts to the Questions screen (`prompts.forward`)
+
+With `prompts.forward: true` (off by default) and a watched work item or run, each interactive prompt Claude raises in
+this session also appears on the platform's Questions screen, on the most recently watched item: an AskUserQuestion
+(`question`), a plan approval (`plan`), an MCP elicitation (`elicitation`), a waiting notification such as "Claude is
+waiting for your input" (`notice`) and, only when `prompts.kinds` lists it, a permission request (`permission`). The
+default kinds are `question`, `plan`, `elicitation` and `notice`.
+
+- **Forward-only for now.** The prompt is still answered in the terminal; the platform row is for visibility and offers
+  only Dismiss. The mod never holds or delays a prompt: it returns Claude's own result at once and raises the row in the
+  background. With forwarding off, nothing watched, the platform unreachable or a CLI without the `session-prompt`
+  feature, prompts behave exactly as without the mod.
+- **Withdrawn when it goes away.** Answering in the terminal (the tool starts), a new prompt you type, the turn ending
+  or being aborted, Stop and the session ending each withdraw the row, with the reason. A reload of the mod withdraws
+  whatever the previous load left open, and a `/clear` or `/resume` withdraws what the previous session raised. A raise
+  the CLI gave up on (platform slow or unreachable) is retried once, so it is withdrawn like any other; none of these
+  withdraws makes the session wait.
+- **Only undecided permissions.** A permission an allow rule or another hook settles is never forwarded, and the
+  "needs your permission" notice that follows a permission prompt is not sent again as a notice.
+- **No prompt text on this machine's surfaces.** The prompt travels only on `devorch prompt raise`'s standard input,
+  where the CLI redacts secrets and caps sizes before sending it; argv, toasts, the status line and `companion.log`
+  carry kinds, ids and exit codes only.
+
 ## Wake modes
 
 Between instructions an interactive run needs something to wake the session: a worker is running, or the run is
@@ -263,6 +286,9 @@ branch on:
 | `watch.wakeOnAnswer` | | `DEVORCH_WATCH_WAKE_ON_ANSWER` | `true` | An answered question on a watched work item wakes the session; off, it only toasts. |
 | `watch.wakeOnRun` | | `DEVORCH_WATCH_WAKE_ON_RUN` | `true` | A watched work item's run reaching Done, Failed or Cancelled, the item being cancelled, or its run waiting on a person at a gate wakes the session with `/devorch:step --work-item <id>`; off, these only toast. Answered questions follow `watch.wakeOnAnswer`. |
 | `events.enabled` | | `DEVORCH_EVENTS_ENABLED` | `true` | Carry every watch on one shared `devorch events` process per backend; `false` keeps one process per watch. |
+| `prompts.forward` | | `DEVORCH_PROMPTS_FORWARD` | `false` | Forward this session's interactive prompts to the Questions screen of the watched work item (see above). |
+| `prompts.kinds` | | `DEVORCH_PROMPTS_KINDS` | `question, plan, elicitation, notice` | Which prompt kinds forward; add `permission` to forward undecided permission requests too. |
+| `prompts.raiseTimeoutMs` | | `DEVORCH_PROMPTS_RAISE_TIMEOUT_MS` | `3000` | How long `devorch prompt raise` waits for the platform (250-30000); the prompt itself never waits. |
 
 These are local DevOrch settings: they govern only this machine's tooling and the server never reads them, while
 product behavior for an org or a user is a platform setting stored on the server (source: the DevOrch workspace rule
@@ -461,6 +487,11 @@ together, and run both checks. CI is paused, so nothing runs them for you.
   any other code is a usage error (rung 4).
 - `devorch run wait <runId> --since <token> [--seconds 25] [--base-url <url>]`: exactly one line (rung 3).
 - `devorch blocker answer <slug> <ref> --stdin --json [--base-url <url>]`: the answer is piped, never in argv.
+- `devorch prompt raise --stdin --json --base-url <url>`: the request `{workItem?, runId?, sessionId, promptKey, kind,
+  toolName?, toolInput?, payload}` (payload v1, `answer_mode: inform`) is piped, never in argv; prints `{taskId,
+  status, created}`. Any non-zero exit leaves the prompt local only. Used only when `features` lists `session-prompt`.
+- `devorch prompt withdraw <taskId> --reason <reason> --json` and `devorch prompt withdraw --session <sessionId>
+  --reason <reason> --json`: reasons `answered_locally`, `turn_complete`, `aborted`, `stop`, `session_end`, `reload`.
 - `devorch work-item watch <slug|id> [--since <token>] [--transport realtime|longpoll] [--base-url <url>]`: one
   `work-item.position` envelope per line whenever the current run's position moves or the current run changes
   (`data.runChanged`). It does not end when a run ends. Exit 0 after the archived line, 66 not found or deleted, 77

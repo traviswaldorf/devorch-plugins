@@ -89,6 +89,9 @@ declare module 'claude-code' {
       watched: { runs: DevorchWatchEntry[]; unwatched?: { kind: 'run' | 'workItem'; id: string; slug: string | null; reason: string; at: number }[] }
       /** The status band row `redraw` writes and `hooks/band.tsx` draws above the prompt; null draws nothing. */
       band: DevorchBandRow | null
+      /** DEV-282: the Claude session that raised forwarded prompts and the base URLs it raised them on, so the next
+       * load withdraws what this one left open (ids and URLs only, never prompt text); null once withdrawn. */
+      prompts: { sessionId: string; baseUrls: string[] } | null
     }
   }
 }
