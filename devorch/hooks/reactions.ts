@@ -36,6 +36,9 @@ export const REF_TOKEN = /^[A-Za-z0-9._-]{1,64}$/
 export const KIND = /^[A-Za-z][A-Za-z_]{0,31}$/
 /** The engine's phase sign-off blocker ref, `SO-<phase>-r<round>[-<n>]` (PhaseCursor.cs:99): owned by the gate row. */
 export const SIGNOFF_REF = /^SO-[0-9]+-r[0-9]+(-[0-9]+)?$/
+/** The phase number of a sign-off ref, and of a phase node id (`…/phases#<n>`). */
+const SIGNOFF_PHASE = /^SO-([0-9]+)-r[0-9]+(?:-[0-9]+)?$/
+const NODE_PHASE = /#([0-9]+)$/
 /** The WAIT reason codes that mean a person is needed at a gate, and the fixed word each toasts. */
 export const GATE_REASONS: Readonly<Record<string, GateWord>> = Object.freeze({
   human_approval_required: 'approval',
@@ -225,12 +228,28 @@ export function positionInputOf(envelope: PlatformEventEnvelope): PositionInput 
   }
 }
 
-/** The gate a line waits at, as `runId|nodeId`, or null: control WAIT with a gate reason, or an open sign-off ref. */
+/**
+ * The gate a line waits at, or null: control WAIT with a gate reason, or an open sign-off ref. A human approval is
+ * keyed `runId|nodeId`. A phase sign-off is keyed `runId|sign-off#<phase>`: it shows first as a
+ * phase_signoff_required WAIT at the phase node (`…phases#<n>`) and, once a driver's fetch raised its `SO-<n>-r…`
+ * blocker, as a blocker_open WAIT with no node, and both lines are the same gate (one toast, one wake).
+ */
 function gateOf(cur: PositionInput): { key: string; word: GateWord } | null {
   if (cur.runId === null || cur.control !== 'WAIT') return null
   const byReason = cur.reasonCode !== null && Object.hasOwn(GATE_REASONS, cur.reasonCode) ? GATE_REASONS[cur.reasonCode] : undefined
   const word: GateWord | undefined = byReason ?? (cur.openBlockers.some((b) => SIGNOFF_REF.test(b.ref)) ? 'sign-off' : undefined)
-  return word ? { key: `${cur.runId}|${cur.nodeId ?? ''}`, word } : null
+  if (!word) return null
+  const phase = word === 'sign-off' ? signOffPhaseOf(cur) : null
+  return { key: phase !== null ? `${cur.runId}|sign-off#${phase}` : `${cur.runId}|${cur.nodeId ?? ''}`, word }
+}
+
+/** The phase a sign-off waits on: from its open `SO-<n>-r…` ref, else from the node id's `#<n>` suffix; null if neither. */
+function signOffPhaseOf(cur: PositionInput): string | null {
+  for (const b of cur.openBlockers) {
+    const m = SIGNOFF_PHASE.exec(b.ref)
+    if (m) return m[1]
+  }
+  return (cur.nodeId !== null ? NODE_PHASE.exec(cur.nodeId)?.[1] : undefined) ?? null
 }
 
 /** The state a line leaves behind. */
