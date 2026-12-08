@@ -147,6 +147,15 @@ Work items, their detail and stage rollup, and what retiring one would do.
 | `preview_work_item_retire` | `devorch tool call preview_work_item_retire --arg slug=<slug>` | What deleting, archiving or restoring a work item would do, without changing anything. |
 | `rollup` | `devorch rollup`<br>`devorch tool call rollup` | Cross-project rollup summary: aggregate totals and per-stage counts across every project. |
 
+### Attachments
+
+Files attached to a work item (tracker or not): list them and download one.
+
+| MCP tool | CLI | Returns |
+|---|---|---|
+| `work_item_attachment_download` | `devorch tool call work_item_attachment_download --arg slug=<slug> --arg attachmentId=<attachmentId> --out <dir>` | Download one attachment of a work item. |
+| `work_item_attachment_list` | `devorch tool call work_item_attachment_list --arg slug=<slug>` | The files attached to a work item, whether or not it is linked to a tracker. |
+
 ### Fan-outs
 
 Worktree fan-out runs of a work item and their variants.
@@ -234,3 +243,5 @@ API health and the signed-in identity.
 | `tracker_list_attachments` | tracker |
 | `tracker_list_options` | tracker |
 | `whoami` | platform |
+| `work_item_attachment_download` | attachments |
+| `work_item_attachment_list` | attachments |

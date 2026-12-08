@@ -2,7 +2,7 @@
 name: step
 argument-hint: "<runId> [--expect workflow=<key>,from=<stage>,until=<stage>] | --work-item <workItemId>"
 description: Processes the next instruction of a DevOrch run by dispatching its work to a devorch:step-worker subagent, keeping the main thread as a thin orchestrator; the companion mod wakes it for the next one (push) or /loop does (poll). TRIGGERS - devorch step, next devorch step, step this run, loop devorch run. USE WHEN - driving a DevOrch SDLC run one instruction at a time with /devorch:step <runId>, woken by the companion mod or repeated with /loop /devorch:step <runId>; or woken with /devorch:step --work-item <workItemId> by a reaction on a watched work item (a question answered, its run finished or cancelled, a gate waiting on a person).
-allowed-tools: mcp__plugin_devorch_api__get_next_instruction, mcp__plugin_devorch_api__apply_instruction_result, mcp__plugin_devorch_api__get_run_position, mcp__plugin_devorch_api__raise_blocker, mcp__devorch__companion, Bash(uv run scripts/worktree_manage.py *), Bash(uv run scripts/app_run.py *), Bash(devorch work-item questions *), Bash(*devorch.exe work-item questions *), Bash(*/devorch work-item questions *)
+allowed-tools: mcp__plugin_devorch_api__get_next_instruction, mcp__plugin_devorch_api__apply_instruction_result, mcp__plugin_devorch_api__get_run_position, mcp__plugin_devorch_api__raise_blocker, mcp__devorch__companion, Bash(uv run scripts/worktree_manage.py *), Bash(uv run scripts/app_run.py *), Bash(devorch work-item questions *), Bash(*devorch.exe work-item questions *), Bash(*/devorch work-item questions *), Bash(devorch work-item fetch *), Bash(*devorch.exe work-item fetch *), Bash(*/devorch work-item fetch *)
 ---
 
 # DevOrch Step
@@ -67,7 +67,7 @@ Exactly one thing wakes this session for a run. Before anything else in a firing
    |---|---|---|
    | `push` | The companion mod: it submits `/devorch:step <runId>` within seconds of the run becoming actionable (a blocker answered, a lease freed or lapsed, the run finished), and hands the wake back once if it turns unhealthy. | **Schedule no wakeup, anywhere.** If this firing runs under `/loop`, stop the loop once (`ScheduleWakeup(stop: true)`) and say in one line that the companion owns the wake now; then carry on. |
    | `poll` | You: `ScheduleWakeup` under `/loop`. | Schedule the wakeups named below. If this firing is not under `/loop` (no `ScheduleWakeup` to call), start `/loop /devorch:step <runId>` at the point where a wakeup is due instead, and end the turn; its first firing picks up from there. |
-   | `unavailable` | Nobody: `wakeMode` is `push` but the companion is unhealthy. | Finish a worker's hand-back if this firing is one (steps 5 to 7, so no work is lost), then launch nothing: print `wake.reason`, say `/devorch:step <runId>` resumes the run once the companion is fixed (or `wakeMode` is set to `auto`/`poll`), stop any `/loop` with `ScheduleWakeup(stop: true)`, and end the turn. |
+   | `unavailable` | Nobody: `wakeMode` is `push` but the companion is unhealthy. | Finish a worker's hand-back if this firing is one (steps 6 to 8, so no work is lost), then launch nothing: print `wake.reason`, say `/devorch:step <runId>` resumes the run once the companion is fixed (or `wakeMode` is set to `auto`/`poll`), stop any `/loop` with `ScheduleWakeup(stop: true)`, and end the turn. |
 
 "Schedule a wakeup" below always means: under `poll` only, as this table says.
 
@@ -134,7 +134,15 @@ hand-back starts **finish**.
    - **Anywhere else**, pass `none`: the worker works in the current checkout.
 
    For earlier stages, pass `none`.
-4. Launch one `devorch:step-worker` subagent (this plugin's worker agent) with this prompt, then end the turn:
+4. **Land the work item's attachments**, before every launch, whatever the stage: run
+   `<devorch> work-item fetch <inputs.workItemSlug> --actor ai` from Bash, where `<devorch>` is the CLI the companion
+   reports (`{action: "status"}` → `cli.path`), else `devorch` on PATH. Add `--base-url <url>` when the run lives on a
+   different server from the resolved `apiBase` (the same rule as the companion's `watch`). It lands every attachment
+   under `<sdlc root>/<slug>/attachments/`, writes nothing when nothing changed, never overwrites a locally edited
+   file, and waits up to 60 seconds for a tracker intake that is still running. Read only its last line. If it exits
+   non-zero, print one status line such as `<slug>: attachment fetch failed (exit 3)` and launch anyway: a fetch never
+   stops a dispatch. Don't read the landed files here; the worker's context lists their paths.
+5. Launch one `devorch:step-worker` subagent (this plugin's worker agent) with this prompt, then end the turn:
 
    ```
    runId: <runId>
@@ -168,12 +176,12 @@ hand-back starts **finish**.
 
 ### Finish (on the worker's hand-back)
 
-5. Parse the hand-back as one JSON object. If it doesn't parse, or step 6 rejects it, relaunch the worker once with
+6. Parse the hand-back as one JSON object. If it doesn't parse, or step 7 rejects it, relaunch the worker once with
    the error appended. On a second failure, call `raise_blocker` with type `error` and treat the run as `WAIT`.
-6. Call `apply_instruction_result(runId, instructionId, <result JSON>, driverId)`. Then, if the companion tool exists,
+7. Call `apply_instruction_result(runId, instructionId, <result JSON>, driverId)`. Then, if the companion tool exists,
    call it with `{action: "handback", runId, instructionId}`, so the mod stops treating that lease as the session's.
-7. Print one line and nothing else about the work, such as `qa/execute DONE (pass 1) - 12/12 passed`.
-8. **Don't wait for a wakeup, with or without `/loop`: go straight back to Launch step 2 in this same turn** and fetch
+8. Print one line and nothing else about the work, such as `qa/execute DONE (pass 1) - 12/12 passed`.
+9. **Don't wait for a wakeup, with or without `/loop`: go straight back to Launch step 2 in this same turn** and fetch
    the next instruction (after the Wake check, unless it said `unavailable`). A `CONTINUE` launches the next worker
    now; a `WAIT` or terminal `control` is handled by the step 2 table. This is what keeps a push-driven run snappy:
    the mod only has to wake the session when the run was waiting on something outside it.
