@@ -51,6 +51,7 @@ import {
 import { NO_WORK_ITEM_REPLY, composeStatus, finishedToastText, timerWanted, type ComposeInput, type SlugState, type ViewToggles } from './status-compose.ts'
 import { bandRow, isVsCodeSurface, statusLineText } from './band-model.ts'
 import { registerBand } from './band.tsx'
+import { CLAIM_TOOL, TITLE_TARGET_TOOLS, composeTitle, decideTitle, initialTitleState, keyFromPrompt, keyOfClaimResult, learn } from './title.ts'
 
 /** The band row `hooks/band.tsx` draws above the prompt (same ref there); `redraw` writes it (AC-7). */
 // Literal on purpose (it equals BAND_REF in band-model.ts): the host state scan reads only a literal reference.
@@ -295,6 +296,8 @@ export const register: Register = (on, options) => {
   let transcriptPath: string | null = null
   let wakeHealth: WakeHealth = { misses: 0, wakeBroken: false }
   let turnRunning = false
+  /** What this session's title is composed from and what the mod last set (DEV-293, hooks/title.ts); closure only. */
+  let title = initialTitleState()
   let lastTurnEnd: number | null = null
   /** A VS Code surface, positively detected (start surface, roster or attach): no band draws there, so the plain
    * text goes to `$.ui.status`; everywhere else the status line is cleared (AC-2, AC-7). */
@@ -2539,6 +2542,44 @@ export const register: Register = (on, options) => {
       if (slug && ops) void ops.autoWatchSlug(slug).catch(() => {})
     } catch {
       // the tool's result stands whatever happens here
+    }
+    return result
+  })
+
+  // ---- session title from the driven work item (DEV-293, DEC-1 to DEC-5) ----------------------------------------
+
+  // Learns the title's slug, and from a leased claim_issue its issue key, from successful main-loop results of the
+  // plugin's own tools. A registration of its own, so auto-watch keeps its list and a claim never starts a watch (DEC-2).
+  on('tool.call', { tool: TITLE_TARGET_TOOLS }, async (_$, e, next) => {
+    const result = await next(e)
+    try {
+      const r = result as { deny?: unknown; isError?: unknown; text?: unknown }
+      if (e.agentId === undefined && r.deny === undefined && r.isError !== true) {
+        const tool = String(e.tool)
+        const slug = workItemOfToolCall(tool, e as unknown as Record<string, unknown>, r.text)
+        const key = tool === CLAIM_TOOL ? keyOfClaimResult(r.text) : null
+        title = learn(title, { key, slug })
+      }
+    } catch {
+      // the tool's result stands whatever happens here
+    }
+    return result
+  })
+
+  // Titles the session on each prompt once a key or slug is known, through the hook result's sessionTitle. It runs
+  // after the client's chain, never blocks the prompt and leaves a person's own name alone (decideTitle).
+  on('classic.UserPromptSubmit', async (_$, e, next) => {
+    const result = await next(e)
+    try {
+      const input = e as unknown as { prompt?: unknown; session_title?: unknown; agent_id?: unknown }
+      if (typeof input.agent_id === 'string' && input.agent_id.length > 0) return result
+      title = learn(title, { key: keyFromPrompt(input.prompt) })
+      const existing = (result as { sessionTitle?: unknown } | undefined)?.sessionTitle
+      const decision = decideTitle(title, composeTitle(title), input.session_title, existing)
+      title = decision.state
+      if (decision.title !== null) return { ...result, sessionTitle: decision.title }
+    } catch {
+      // the prompt goes on with the client's result whatever happens here
     }
     return result
   })

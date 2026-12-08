@@ -226,6 +226,23 @@ off (it exits 79 and is respawned with `--since`).
 The companion tool takes `watch {workItem}` / `unwatch {workItem}` for the same watches; the step skill's
 `watch {runId}` arms the run watch that drives its wakes. Watch state saved by an older mod restores as run watches.
 
+### Session titles
+
+The mod titles the interactive session that drives a work item, through the `sessionTitle` of its UserPromptSubmit
+hook, so the terminal tab and the `claude --resume` picker show the item instead of the generated summary. The title is
+`<KEY> <slug>` (for example `DEV-293 session-title-from-work-item`), the slug alone when no issue key is known, or the
+key alone until the slug arrives; an all-digit key (Azure DevOps, Monday) shows as `#<n>`. Only identifiers enter it,
+never the item's name or any question text. When it lands: `/devorch:sdlc-drive <KEY>` titles the session `<KEY>` at
+the first prompt and `<KEY> <slug>` at the next prompt after START; the discovery path (no argument) titles it
+`<KEY> <slug>` at the first prompt after `claim_issue` and START; `--run <runId>` and `/devorch:step <runId>` show the
+slug alone, from the next prompt after the run's instruction is read (companion wakes count as prompts). The title is
+re-applied on every main-loop prompt, so it comes back after `/clear` and compaction, and a resumed session keeps one
+that names its slug. A person's `/rename` wins: when the session's title differs from the last one the mod set, the mod
+stops titling for the rest of the session (and another hook's `sessionTitle` for the same prompt is never overridden). Not titled: headless `--headless` / `devorch run supervise` children,
+step-worker subagents, and sessions that drive through another DevOrch MCP server (such as `devorch-local-mcp`), since
+the mod learns only from this plugin's tools in the main loop. The Claude desktop app's session list was not verified
+to show the hook title, and a Claude Code client without the hook's `sessionTitle` field keeps its generated title.
+
 ### Forwarding prompts to the Questions screen (`prompts.forward`)
 
 With `prompts.forward: true` (off by default) and a watched work item or run, each interactive prompt Claude raises in
