@@ -1540,7 +1540,9 @@ export const register: Register = (on, options) => {
         if (child.stopped) return
         // The heal is armed by the child's first ready line (onEventsLine), not here: a child that never connects never
         // heals the ladder, and one that is ready heals HEAL_MS later however this loop got here (DEV-287 AC-13).
-        const heal = new HealOnReady($.clock, () => setChildLadder(child, afterHealthyChild(child.ladder)), HEAL_MS)
+        // The mod loader allows $ only as $.noun.event(...) at the call site, never $.clock as a value: wrap it.
+        const healClock = { after: (ms: number, fn: () => void) => $.clock.after(ms, fn) }
+        const heal = new HealOnReady(healClock, () => setChildLadder(child, afterHealthyChild(child.ladder)), HEAL_MS)
         child.heal = heal
         let code: number | null = null
         let unsupported = false
