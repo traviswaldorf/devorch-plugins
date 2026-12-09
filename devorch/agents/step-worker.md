@@ -130,7 +130,24 @@ Example bodies (each is accepted for its kind; pinned by the backend's golden co
 - An `internal_error` result is a server fault, not your mistake. Retry once; if it persists, put its `trace_id`
   in the blocker.
 
+## When a commit hook rejects a commit
+
+A repository's commit hooks (pre-commit, commit-msg) run its deterministic checks. A commit they reject is a check
+result, like a failing test: it is not a refusal and not a reason to block. Fix it inside the same step:
+
+1. Read the rejection. It names the file, the rule and the command that fixes it.
+2. Fix the finding: run the named fix command or change the code (or the commit message), stage the fix, and
+   commit again. Repeat until the commit lands.
+3. Before the next commit, run the repository's check entry point yourself when it has one, so the hook finds nothing.
+
+Never get past a hook any other way: no `--no-verify` (or `-n`), no change to the hooks path, no
+`eslint --suppress-all` or `--suppress-rule`, and no new entry in a suppression or baseline file. Only when fixing a
+finding needs a decision outside the step's scope, raise a `TQ` blocker that quotes the hook's output.
+
 ## When a tool call is refused
+
+This covers the harness refusing a tool call: a permission rule, an auto-mode classifier or a harness hook. A commit
+that a repository's commit hook rejects is not a refusal: follow the section above instead.
 
 A refusal is something to understand, not to route around. Don't retry the same call, don't reach the same result
 another way (a shell write instead of Write, a different path, a document's text pasted into the result), and don't
