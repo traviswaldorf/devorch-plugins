@@ -156,11 +156,12 @@ Launch the restart-safe supervisor **backgrounded** so this session stays respon
 
 `<devorch>` is the CLI the companion recorded, in this order:
 
-1. the `cli.path` the companion tool reports (`{action: "status"}`): `DEVORCH_EXE`, the plugin's `devorchExe` option or
-   the absolute path its PATH lookup found;
-2. in the DevOrch workspace, `${CLAUDE_PROJECT_DIR}/tools/devorch/devorch.exe` when it exists (a local build of
-   `main`; rebuild it from `app/backend/src/DevOrchestrator.Cli` if it is stale);
-3. `devorch` on PATH.
+1. the `cli.path` the companion tool reports (`{action: "status"}`): `DEVORCH_EXE`, the plugin's `devorchExe` option,
+   the install launcher or the absolute path its PATH lookup found;
+2. `devorch` on PATH (the installed CLI that `devorch update` keeps current).
+
+To drive a run with an unreleased build, point `DEVORCH_EXE` (or `devorchExe`) at that build; never fall back to a
+local build silently.
 
 If the chosen binary answers `Error: 'run' is not a command.`, it predates the `run` commands: say so and ask the user
 to update the CLI (`devorch update`; a CLI too old to have it: `npm i -g dev-orchestrator-cli@latest` or
