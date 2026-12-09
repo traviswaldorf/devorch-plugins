@@ -15,7 +15,7 @@ import {
 } from './core.ts'
 import type { SlugState, ViewToggles } from './status-compose.ts'
 import {
-  DEFAULT_PROMPT_SETTINGS, WITHDRAW_REASONS, isSessionId, isTaskId, promptSettingsFrom,
+  UNRESOLVED_PROMPT_SETTINGS, WITHDRAW_REASONS, isSessionId, isTaskId, promptSettingsFrom,
   type PromptSettings, type WithdrawReason,
 } from './prompts.ts'
 
@@ -1073,7 +1073,7 @@ export interface Settings {
 /** Before the first resolve: nothing is known yet (the status reports `unresolved`; no watch starts without a base). */
 export const UNRESOLVED: Settings = {
   apiBase: null, wakeMode: 'auto', fallbackWakeupSeconds: FALLBACK_WAKEUP_DEFAULT, longPollSeconds: WAIT_SECONDS, watchTransport: null,
-  updateChannel: 'latest', autoWatch: true, wakeOnAnswer: true, wakeOnRun: true, eventsEnabled: true, prompts: DEFAULT_PROMPT_SETTINGS, origins: {}, root: null, files: [], warnings: [], errors: [], resolved: false,
+  updateChannel: 'latest', autoWatch: true, wakeOnAnswer: true, wakeOnRun: true, eventsEnabled: true, prompts: UNRESOLVED_PROMPT_SETTINGS, origins: {}, root: null, files: [], warnings: [], errors: [], resolved: false,
 }
 
 /** The view's values as the mod's settings. Values are validated defensively (the CLI already typed them). */

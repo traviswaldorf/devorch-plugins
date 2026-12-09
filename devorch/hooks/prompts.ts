@@ -26,8 +26,8 @@ export const SESSION_PROMPT_FEATURE = 'session-prompt'
 export const PROMPT_KINDS = ['permission', 'question', 'plan', 'elicitation', 'notice'] as const
 export type PromptKind = (typeof PROMPT_KINDS)[number]
 
-/** `prompts.kinds` when the view has no such key (the CLI default): permissions are opt-in (BQ-1). */
-export const DEFAULT_PROMPT_KINDS: readonly PromptKind[] = ['question', 'plan', 'elicitation', 'notice']
+/** `prompts.kinds` when the view has no such key (the CLI default): every kind, permission included. */
+export const DEFAULT_PROMPT_KINDS: readonly PromptKind[] = ['permission', 'question', 'plan', 'elicitation', 'notice']
 
 /** `prompts.raiseTimeoutMs`: the CLI's own budget for the POST (default and range as the CLI declares them). */
 export const RAISE_TIMEOUT_DEFAULT_MS = 3_000
@@ -67,7 +67,7 @@ export const WAITING_NOTIFICATIONS = ['permission_prompt', 'idle_prompt', 'elici
 // ---- settings and the gate -----------------------------------------------------------------------------------
 
 export interface PromptSettings {
-  /** `prompts.forward`: off by default; the mod forwards nothing while it is off. */
+  /** `prompts.forward`: on by default (the CLI's default); the mod forwards nothing while it is off. */
   forward: boolean
   /** `prompts.kinds`: which kinds forward when `forward` is on. */
   kinds: readonly PromptKind[]
@@ -75,13 +75,17 @@ export interface PromptSettings {
   raiseTimeoutMs: number
 }
 
-export const DEFAULT_PROMPT_SETTINGS: PromptSettings = { forward: false, kinds: DEFAULT_PROMPT_KINDS, raiseTimeoutMs: RAISE_TIMEOUT_DEFAULT_MS }
+export const DEFAULT_PROMPT_SETTINGS: PromptSettings = { forward: true, kinds: DEFAULT_PROMPT_KINDS, raiseTimeoutMs: RAISE_TIMEOUT_DEFAULT_MS }
+
+/** Before the CLI view resolves nothing is known, so forwarding stays off (fail-closed, as promptSettingsFrom). */
+export const UNRESOLVED_PROMPT_SETTINGS: PromptSettings = { ...DEFAULT_PROMPT_SETTINGS, forward: false }
 
 /** The `config get` view keys behind PromptSettings. */
 export const PROMPT_VIEW_KEYS = { forward: 'prompts.forward', kinds: 'prompts.kinds', raiseTimeoutMs: 'prompts.raiseTimeoutMs' } as const
 
-/** PromptSettings from the view's raw values (`values[key]?.value`), validated defensively: an older CLI without the
- * keys, or a malformed value, leaves forwarding off or the default. */
+/** PromptSettings from the view's raw values (`values[key]?.value`), validated defensively and fail-closed: the
+ * CLI reports the default (on) itself, so an older CLI without the keys, or a non-boolean `prompts.forward`, leaves
+ * forwarding off; a missing or malformed kinds list or timeout takes the default. */
 export function promptSettingsFrom(get: (key: string) => unknown): PromptSettings {
   const kindsRaw = get(PROMPT_VIEW_KEYS.kinds)
   const kinds = Array.isArray(kindsRaw)

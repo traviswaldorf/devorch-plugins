@@ -248,11 +248,21 @@ to show the hook title, and a Claude Code client without the hook's `sessionTitl
 
 ### Forwarding prompts to the Questions screen (`prompts.forward`)
 
-With `prompts.forward: true` (off by default) and a watched work item or run, each interactive prompt Claude raises in
-this session also appears on the platform's Questions screen, on the most recently watched item: an AskUserQuestion
-(`question`), a plan approval (`plan`), an MCP elicitation (`elicitation`), a waiting notification such as "Claude is
-waiting for your input" (`notice`) and, only when `prompts.kinds` lists it, a permission request (`permission`). The
-default kinds are `question`, `plan`, `elicitation` and `notice`.
+Forwarding is on by default (`prompts.forward: true`). With a watched work item or run, each interactive prompt Claude
+raises in this session also appears on the platform's Questions screen, on the most recently watched item: a permission
+request (`permission`), an AskUserQuestion (`question`), a plan approval (`plan`), an MCP elicitation (`elicitation`)
+and a waiting notification such as "Claude is waiting for your input" (`notice`). All five kinds forward by default.
+
+- **What leaves this machine by default.** For a session attached to a watched run or work item, a permission request
+  sends the tool's input (the command, file path or edit, redacted and size-capped by the CLI) to the platform, as well
+  as question, plan and elicitation text. A session that watches nothing forwards nothing. To keep prompts local, opt out
+  in any of these ways:
+  - `devorch config set prompts.forward false` (or `"prompts": {"forward": false}` in a settings file, `--scope
+    local` for this machine or `--scope project` for the repo) turns forwarding off entirely;
+  - `DEVORCH_PROMPTS_FORWARD=false` in the environment turns it off for that process tree;
+  - an explicit `prompts.kinds` list without `permission` (for example `devorch config set prompts.kinds
+    question,plan,elicitation,notice`, or `DEVORCH_PROMPTS_KINDS`) keeps permission requests local and still forwards
+    the rest; leave out any other kind the same way. An explicit list replaces the default.
 
 - **Forward-only for now.** The prompt is still answered in the terminal; the platform row is for visibility and offers
   only Dismiss. The mod never holds or delays a prompt: it returns Claude's own result at once and raises the row in the
@@ -308,8 +318,8 @@ branch on:
 | `watch.wakeOnRun` | | `DEVORCH_WATCH_WAKE_ON_RUN` | `true` | A watched work item's run reaching Done, Failed or Cancelled, the item being cancelled, or its run waiting on a person at a gate wakes the session with `/devorch:step --work-item <id>`; off, these only toast. Answered questions follow `watch.wakeOnAnswer`. |
 | `events.enabled` | | `DEVORCH_EVENTS_ENABLED` | `true` | Carry every watch on one shared `devorch events` process per backend; `false` keeps one process per watch. |
 | `events.firstConnectWindowMs` | | `DEVORCH_EVENTS_FIRST_CONNECT_WINDOW_MS` | unset (no limit) | How long a new `devorch events` process keeps retrying its first connect before it exits 75. Unset, it retries on the back-off until the API answers, so a process started during an API outage connects when the API returns. `0` restores the original 3 attempts; another value is a window in milliseconds, up to 300000. |
-| `prompts.forward` | | `DEVORCH_PROMPTS_FORWARD` | `false` | Forward this session's interactive prompts to the Questions screen of the watched work item (see above). |
-| `prompts.kinds` | | `DEVORCH_PROMPTS_KINDS` | `question, plan, elicitation, notice` | Which prompt kinds forward; add `permission` to forward undecided permission requests too. |
+| `prompts.forward` | | `DEVORCH_PROMPTS_FORWARD` | `true` | Forward this session's interactive prompts to the Questions screen of the watched work item (see above). On by default, so redacted permission tool input leaves the machine for attached sessions; `false` keeps every prompt local. |
+| `prompts.kinds` | | `DEVORCH_PROMPTS_KINDS` | `permission, question, plan, elicitation, notice` | Which prompt kinds forward. An explicit list replaces the default; leave out `permission` to keep undecided permission requests local. |
 | `prompts.raiseTimeoutMs` | | `DEVORCH_PROMPTS_RAISE_TIMEOUT_MS` | `3000` | How long `devorch prompt raise` waits for the platform (250-30000); the prompt itself never waits. |
 
 These are local DevOrch settings: they govern only this machine's tooling and the server never reads them, while
