@@ -51,9 +51,12 @@ the DevOrch workspace's own `devorch-guard` mod.
 4. **Start Claude Code** in your repository, check `/mcp` lists `plugin:devorch:api` as connected, then
    run `/devorch:sdlc-drive <integrationExternalId>`.
 
-After upgrading the CLI (`devorch update`, below), update the plugin to the same version with `devorch plugin install`
-(it runs `claude plugin marketplace update devorch-cli` and `claude plugin update devorch@devorch-cli`). The status band
-names the command whenever the plugin and the CLI versions differ, in either direction.
+`devorch update` (below) brings an installed plugin to the same version as the CLI: it runs
+`claude plugin marketplace update devorch-cli` and `claude plugin update devorch@devorch-cli` for each scope the plugin is
+installed in here, and never installs it where it is absent. When it cannot finish (the marketplace has not published the
+new version yet, or a `claude` command failed), it prints one line starting `Next: run devorch plugin install`; run that,
+or run `devorch update` again a little later. The status band names the command whenever the plugin and the CLI
+versions differ, in either direction.
 
 ### No GitHub SSH key: `CLAUDE_CODE_PLUGIN_PREFER_HTTPS=1`
 
@@ -77,8 +80,7 @@ version folder and switches `current`; it never overwrites a file a running proc
 sessions open, on Windows too:
 
 ```bash
-devorch update                  # newest release on your channel (--channel next for prereleases)
-devorch plugin install          # bring the plugin to the same version
+devorch update                  # newest release on your channel (--channel next for prereleases), plugin included
 devorch update --rollback       # back to the previous version (pins it; a plain `devorch update` unpins)
 devorch update --version 0.48.0 # exactly this version, pinned
 devorch update --list           # installed versions, current and previous
@@ -411,13 +413,11 @@ ever needs rolling back.
 Put a setting in a DevOrch settings file, for example a team default in the committed `.devorch/settings.json`:
 
 ```json
-{ "$schema": "./devorch-settings.v1.json",
-  "apiBase": "http://localhost:8700", "wake": { "mode": "poll" } }
+{ "apiBase": "http://localhost:8700", "wake": { "mode": "poll" } }
 ```
 
-For editor completion, write the schema beside the file with `devorch config schema > .devorch/devorch-settings.v1.json`
-(it is generated from the CLI's settings catalog, so regenerate it after a CLI update). `$schema` is a relative path
-because the schema has no public URL yet.
+You need no local copy of the settings schema: `devorch config set` rejects an unknown key, `devorch config validate`
+checks every settings file against the schema of the CLI you run, and `devorch config schema` prints that schema.
 
 Commands in the project file's `hooks` and its `env` block run only after you approve them once
 (`devorch config approve`; it asks for confirmation, so from Claude Code's `!` prefix or any shell without a terminal
