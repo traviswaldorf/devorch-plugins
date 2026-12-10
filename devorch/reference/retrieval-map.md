@@ -156,6 +156,14 @@ Files attached to a work item (tracker or not): list them and download one.
 | `work_item_attachment_download` | `devorch tool call work_item_attachment_download --arg slug=<slug> --arg attachmentId=<attachmentId> --out <dir>` | Download one attachment of a work item. |
 | `work_item_attachment_list` | `devorch tool call work_item_attachment_list --arg slug=<slug>` | The files attached to a work item, whether or not it is linked to a tracker. |
 
+### Estimates
+
+A work item's story point estimate versions, effective points, request state, notices, run actuals and child roll-up.
+
+| MCP tool | CLI | Returns |
+|---|---|---|
+| `get_work_item_estimates` | `devorch work-item estimates <slug>`<br>`devorch tool call get_work_item_estimates --arg slug=<slug>` | A work item's story point estimate history: effective_points {points, split_me, source override\|estimate\|tracker\|none, version}; versions newest first {version, trigger intake\|research\|plan\|intent-revised\|manual, basis holistic\|analogical\|enumerated\|human, points, split_me, band_index, confidence, token_cost_p50, token_cost_p90, reason, step_key, run_id, recorded_at}; request (the one pending request: status, status_reason such as producer_not_configured, trigger, request_version, not_before); producer_armed; notices (boundary-crossed, override-conflict, split-suggested with question_key); actuals per finished run (tokens in and out, passes, back_edges, wall_clock_seconds, telemetry_completeness); write_back (newest tracker points write per issue); and rollup over the item's decomposition and tracker children {total_points, children, with_points, missing, split_me, items}. |
+
 ### Fan-outs
 
 Worktree fan-out runs of a work item and their variants.
@@ -219,6 +227,7 @@ API health and the signed-in identity.
 | `get_session_transcript` | sessions |
 | `get_step_output` | artifacts |
 | `get_step_prompt` | instruction |
+| `get_work_item_estimates` | estimates |
 | `get_work_item_history` | history |
 | `get_work_item_traceability` | traceability, requirements, questions, decisions |
 | `health` | platform |
