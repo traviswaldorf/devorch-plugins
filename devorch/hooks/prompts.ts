@@ -6,8 +6,10 @@
  * payload v1 here, and nothing host-shaped leaves this file. It also keys each prompt (PromptKey), dedupes notices,
  * decides the gate and keeps the per-prompt state that tells `register.ts` when to raise and when to withdraw.
  *
- * Forward-only (DEC-6, DEC-9): every prompt is raised with `answer_mode: 'inform'`, the hook returns the host's own
- * result without waiting on any devorch child, and the platform accepts only `dismiss` for it.
+ * Forward-only by default (DEC-6, DEC-9): a prompt is raised with `answer_mode: 'inform'`, the hook returns the host's
+ * own result without waiting on any devorch child, and the platform accepts only `dismiss` for it. DEV-295 phase 7:
+ * only when race.ts's raceGate passes (AnswerBack on, the CLI can resolve, a main-loop permission, question or plan)
+ * does the mod ask for `answer`, await the raise and race the web (the server still decides the stored mode).
  *
  * Text-free invariant (R8, AC-35): prompt text (tool input, question, option, plan, message) is only ever placed in
  * the raise request, which `register.ts` writes to the raise child's stdin. Nothing here builds argv, toasts, status
@@ -21,6 +23,17 @@
 
 /** The `version --json` feature that says the CLI has `prompt raise`, `prompt wait` and `prompt withdraw`. */
 export const SESSION_PROMPT_FEATURE = 'session-prompt'
+
+/** The `version --json` feature that says the CLI has `prompt resolve`, `prompt wait` exiting Closed on `resolved`,
+ * and `prompt raise --json` printing the stored answer mode (DEV-295 phase 5). */
+export const SESSION_PROMPT_RESOLVE_FEATURE = 'session-prompt-resolve'
+
+/** What the terminal decided on a forwarded prompt: the `--decision` of `prompt resolve`. */
+export const RESOLVE_DECISIONS = ['allow', 'deny'] as const
+export type ResolveDecision = (typeof RESOLVE_DECISIONS)[number]
+
+/** The answer mode the server stored for a raised prompt: only `answer` lets the raiser answer it from the web. */
+export type AnswerMode = 'answer' | 'inform'
 
 /** Payload v1's kinds (SessionPromptPayloadV1.PromptKind). */
 export const PROMPT_KINDS = ['permission', 'question', 'plan', 'elicitation', 'notice'] as const
@@ -37,6 +50,13 @@ export const RAISE_TIMEOUT_RANGE = [250, 30_000] as const
 export const RAISE_PROCESS_SLACK_MS = 15_000
 /** The withdraw child's budget (one POST, no long-poll). */
 export const WITHDRAW_TIMEOUT_MS = 20_000
+/** The resolve child's budget (one POST, no long-poll), and the delays before the second, third and fourth attempt
+ * of a resolve the platform did not take: bounded, and stopped at session end. */
+export const RESOLVE_TIMEOUT_MS = 20_000
+export const RESOLVE_RETRY_DELAYS_MS = [2_000, 10_000, 30_000] as const
+/** How long after the session stops waiting on a permission prompt a missing `tool.run` means the person said no
+ * (DEC-11 settle detection: an allowed call reaches `tool.run` at once). */
+export const PERMISSION_SETTLE_MS = 1_500
 
 /** The CLI's exit code when the platform is unreachable or did not answer within `prompts.raiseTimeoutMs`. */
 export const EXIT_UNAVAILABLE = 69
@@ -51,8 +71,22 @@ export function raiseMayHaveLanded(exitCode: number | null): boolean {
   return exitCode === null || exitCode === EXIT_UNAVAILABLE
 }
 
+/**
+ * Whether a resolve should be sent again: the CLI could not reach the platform (exit 69) or the child never reported
+ * (null). Exit 0 (resolved, or already closed), 3 (the web answered first), 64 (usage), 66 (not found), 77 (401/403)
+ * and any other code are final: the platform has recorded an outcome, or never will for this call.
+ */
+export function resolveShouldRetry(exitCode: number | null): boolean {
+  return exitCode === null || exitCode === EXIT_UNAVAILABLE
+}
+
 /** Why a forwarded prompt was withdrawn: the `--reason` the mod passes (at most 100 characters at the CLI). */
-export const WITHDRAW_REASONS = ['answered_locally', 'turn_complete', 'aborted', 'stop', 'session_end', 'reload'] as const
+export const WITHDRAW_REASONS = [
+  'answered_locally', 'turn_complete', 'aborted', 'stop', 'session_end', 'reload',
+  // DEV-295 phase 7: the person chose the terminal's full dialog; the race's pane could not be placed; an answer-mode
+  // row whose raise came back after the hook stopped waiting for it (nothing waits on it, so it is not left open).
+  'full_dialog', 'no_pane', 'no_race',
+] as const
 export type WithdrawReason = (typeof WITHDRAW_REASONS)[number]
 
 /** Tools whose prompt is the tool's own dialog, forwarded from `classic.PreToolUse` with their own kind. */
@@ -202,12 +236,19 @@ export interface DetectedPrompt {
 export interface PayloadV1 {
   version: 1
   kind: PromptKind
-  answer_mode: 'inform'
+  /** What the mod asks for: `inform`, or `answer` for a prompt it will race (raiseRequest). The server decides. */
+  answer_mode: AnswerMode
   tool_name?: string
   mcp_server?: string
   questions?: { header: string; question: string; multi_select: boolean; allow_other: boolean; options: { value: string; label: string; description?: string; preview?: string }[] }[]
   plan_text?: string
   message?: string
+  /** The loop that raised the prompt: empty for the session's main loop, the agent id for a subagent. Set at raise
+   * (raiseRequest), never at detection. */
+  agent_id?: string
+  /** Whether an organization-managed rule asks about this prompt: false only when the mod knows none does (managedRuleOf);
+   * unknown is true. Set at raise (raiseRequest). */
+  managed_rule?: boolean
 }
 
 /** Keys of a `tool.call` / `tool.run` envelope that are not the tool's input (the host reserves them). */
@@ -365,7 +406,15 @@ export interface RaiseRequest {
   payload: PayloadV1
 }
 
-export function raiseRequest(p: DetectedPrompt, key: string, sessionId: string, target: PromptTarget): RaiseRequest {
+/**
+ * The request for `p` under `key`. The payload gains the facts the server classifier reads (AC-21): `agent_id` (empty
+ * for the main loop, the subagent's id otherwise) and `managed_rule` (fail-closed: true unless the caller knows no
+ * organization-managed rule asks, see managedRuleOf). It asks for `inform` unless `ask` is `answer` (a prompt the mod
+ * will race); the server decides the stored mode.
+ */
+export function raiseRequest(
+  p: DetectedPrompt, key: string, sessionId: string, target: PromptTarget, managedRule: boolean = true, ask: AnswerMode = 'inform',
+): RaiseRequest {
   return {
     ...(target.workItem ? { workItem: target.workItem } : {}),
     ...(target.runId ? { runId: target.runId } : {}),
@@ -374,7 +423,7 @@ export function raiseRequest(p: DetectedPrompt, key: string, sessionId: string, 
     kind: p.kind,
     ...(p.toolName ? { toolName: p.toolName } : {}),
     ...(p.kind === 'permission' ? { toolInput: p.toolInput } : {}),
-    payload: p.payload,
+    payload: { ...p.payload, answer_mode: ask === 'answer' ? 'answer' : 'inform', agent_id: p.agentId ?? '', managed_rule: managedRule !== false },
   }
 }
 
@@ -383,20 +432,159 @@ export function raiseStdin(request: RaiseRequest): string {
   return JSON.stringify(request)
 }
 
-/** `prompt raise --json` stdout -> the task id of an open prompt, or null (closed, unparsable or no id). */
-export function parseRaiseResult(stdout: string | null): string | null {
+/** An open prompt the raise stored: its task id and the answer mode the server chose (inform when the CLI printed none). */
+export interface RaiseOutcome {
+  taskId: string
+  answerMode: AnswerMode
+}
+
+/** `prompt raise --json` stdout -> the open prompt it stored, or null (closed, unparsable or no id). A missing or
+ * unknown `answerMode` (an older CLI or server) reads as `inform`: only an explicit `answer` is answerable. */
+export function parseRaiseOutcome(stdout: string | null): RaiseOutcome | null {
   if (!stdout) return null
   for (const line of stdout.split(/\r?\n/).reverse()) {
     const t = line.trim()
     if (!t.startsWith('{')) continue
     try {
-      const v = JSON.parse(t) as { taskId?: unknown; status?: unknown }
-      return typeof v.taskId === 'string' && TASK_ID.test(v.taskId) && (v.status === undefined || v.status === 'open') ? v.taskId : null
+      const v = JSON.parse(t) as { taskId?: unknown; status?: unknown; answerMode?: unknown }
+      if (!(typeof v.taskId === 'string' && TASK_ID.test(v.taskId) && (v.status === undefined || v.status === 'open'))) return null
+      return { taskId: v.taskId, answerMode: v.answerMode === 'answer' ? 'answer' : 'inform' }
     } catch {
       return null
     }
   }
   return null
+}
+
+/** `prompt raise --json` stdout -> the task id of an open prompt, or null (closed, unparsable or no id). */
+export function parseRaiseResult(stdout: string | null): string | null {
+  return parseRaiseOutcome(stdout)?.taskId ?? null
+}
+
+// ---- managedRule: does an organization-managed rule ask about this prompt? (AC-21, DEC-11) ------------------------
+
+/** What `tool.check` decided for one call (the verdict chain's answer, observed by the mod): the classification facts
+ * the PermissionRequest payload lacks (it carries no rule source). */
+export interface CheckFacts {
+  decision: string
+  /** The settings rule that decided, as written (`Bash(git push:*)`); null for a mode or a tool's own check. */
+  rule: string | null
+  /** The organization's ceiling for the call (`ask` / `deny`); null where none is set. */
+  ceiling: string | null
+  /** The classic hook event that decided, or the plugin whose hook asked, or the option whose own check asked. */
+  hook: string | null
+  plugin: string | null
+  setting: string | null
+}
+
+/** One permission rule in force, as the engine's `rules` value lists it (EngineState.rules.rules). */
+export interface EngineRule {
+  behavior: string
+  rule: string
+  source: string
+}
+
+/** Rule sources a person or the session wrote: anything else (`policy`, `flag`, an unknown source) may be managed. */
+export const UNMANAGED_RULE_SOURCES: readonly string[] = ['user', 'project', 'local', 'cli', 'command', 'session', 'engine']
+
+/** `tool.check`'s result -> CheckFacts, or null when it is not a verdict. */
+export function checkFactsOf(result: unknown): CheckFacts | null {
+  if (typeof result !== 'object' || result === null) return null
+  const r = result as { decision?: unknown; rule?: unknown; ceiling?: unknown; hook?: unknown; plugin?: unknown; setting?: unknown }
+  const decision = str(r.decision)
+  if (decision === null) return null
+  return { decision, rule: str(r.rule), ceiling: str(r.ceiling), hook: str(r.hook), plugin: str(r.plugin), setting: str(r.setting) }
+}
+
+/** The engine's `rules` state value -> its rules, or null when the host serves none (kept elsewhere, or too large). */
+export function engineRulesOf(value: unknown): EngineRule[] | null {
+  if (typeof value !== 'object' || value === null) return null
+  const list = (value as { rules?: unknown }).rules
+  if (!Array.isArray(list)) return null
+  return list
+    .filter((r): r is Record<string, unknown> => typeof r === 'object' && r !== null)
+    .map((r) => ({ behavior: typeof r.behavior === 'string' ? r.behavior : '', rule: typeof r.rule === 'string' ? r.rule : '', source: typeof r.source === 'string' ? r.source : '' }))
+}
+
+/** Whether a permission rule (`Bash`, `Bash(git push:*)`, `mcp__server`, `mcp__server__tool`) names `tool`. */
+export function ruleNamesTool(rule: string, tool: string): boolean {
+  return rule === tool || rule.startsWith(`${tool}(`) || (tool.startsWith('mcp__') && tool.startsWith(`${rule}__`))
+}
+
+function managedSource(source: string): boolean {
+  return !UNMANAGED_RULE_SOURCES.includes(source)
+}
+
+/**
+ * Whether an organization-managed rule asks about a prompt (the payload's `managed_rule`). Fail-closed: false only when
+ * the mod knows no managed rule is involved; anything it cannot tell is true (DEC-11: unknown is never false).
+ *
+ * - A permission is judged from its `tool.check` verdict (`check`): an organization ceiling, a hook's or plugin's ask,
+ *   or an option's own check is true (their source cannot be told); a deciding rule is true unless the engine's rules
+ *   list it only from sources a person or the session wrote; no rule at all (the mode asked) is false. No verdict
+ *   observed is true.
+ * - A question or plan is raised before its verdict, so it is judged from the engine's rules: true when they cannot be
+ *   read or a rule from a managed source names the tool (an MCP tool always, as its ceiling cannot be read here).
+ * - A notice or elicitation names no tool: true (the server keeps them informational anyway).
+ */
+export function managedRuleOf(kind: PromptKind, tool: string | null, check: CheckFacts | null, rules: readonly EngineRule[] | null): boolean {
+  if (kind === 'permission') {
+    if (check === null) return true
+    if (check.ceiling !== null || check.hook !== null || check.plugin !== null || check.setting !== null) return true
+    if (check.rule === null) return false
+    if (rules === null) return true
+    const named = rules.filter((r) => r.rule === check.rule)
+    return named.length === 0 || named.some((r) => managedSource(r.source))
+  }
+  if (kind === 'question' || kind === 'plan') {
+    if (tool === null || rules === null || tool.startsWith('mcp__')) return true
+    return rules.some((r) => managedSource(r.source) && ruleNamesTool(r.rule, tool))
+  }
+  return true
+}
+
+/** One observed `tool.check` ask, kept until a PermissionRequest for the same call reads it. */
+interface CheckEntry {
+  tool: string
+  agentId: string | null
+  input: unknown
+  facts: CheckFacts
+  hash: string | null
+}
+
+/**
+ * The recent `tool.check` asks of this load, so a PermissionRequest (which has no tool_use_id and no rule source) finds
+ * the verdict of its own call: matched by tool, loop and input hash (H8). Inputs are hashed only on lookup, so an ask
+ * that is never forwarded costs a reference. Bounded: the oldest asks fall out.
+ */
+export class CheckLedger {
+  static readonly LIMIT = 32
+  private readonly entries: CheckEntry[] = []
+
+  /** A `tool.check` answered `ask` for this call (any other verdict raises no prompt and is not kept). */
+  note(tool: string, agentId: string | null, input: unknown, facts: CheckFacts): void {
+    if (facts.decision !== 'ask') return
+    this.entries.push({ tool, agentId, input, facts, hash: null })
+    if (this.entries.length > CheckLedger.LIMIT) this.entries.shift()
+  }
+
+  /** The newest ask for this call, removed from the ledger; null when none was observed. */
+  take(tool: string | null, agentId: string | null, inputHash: string): CheckFacts | null {
+    if (tool === null) return null
+    for (let i = this.entries.length - 1; i >= 0; i--) {
+      const e = this.entries[i]!
+      if (e.tool !== tool || e.agentId !== agentId) continue
+      e.hash ??= hashOf(canonicalJson(e.input))
+      if (e.hash !== inputHash) continue
+      this.entries.splice(i, 1)
+      return e.facts
+    }
+    return null
+  }
+
+  get size(): number {
+    return this.entries.length
+  }
 }
 
 const TASK_ID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/
@@ -457,6 +645,17 @@ export function hashOf(canonical: string): string {
   return sha256Hex(canonical).slice(0, 32)
 }
 
+/**
+ * Whether an outermost `tool.call` result is a refusal: a `deny` member (a hook's refusal), or `isError` true, which is
+ * how the host resolves a call the person answered No to in its own dialog (probe R: `{ref, result, text, isError}`,
+ * no `deny`; DEV-295 F2). The caller attributes it only to an open permission prompt of the same call.
+ */
+export function refusedResult(result: unknown): boolean {
+  if (typeof result !== 'object' || result === null) return false
+  const r = result as { deny?: unknown; isError?: unknown }
+  return r.deny !== undefined || r.isError === true
+}
+
 // ---- per-prompt state ----------------------------------------------------------------------------------------
 
 export type PromptPhase = 'raising' | 'open' | 'closed'
@@ -477,18 +676,30 @@ export interface PromptEntry {
   phase: PromptPhase
   /** Set once the raise printed an open task. */
   taskId: string | null
+  /** The answer mode the server stored (from the raise result; inform until then, and when the CLI printed none). */
+  answerMode: AnswerMode
   /** A withdraw asked for while the raise was still running: sent as soon as the task id is known. */
   withdrawPending: WithdrawReason | null
+  /** The terminal's decision that came with the pending withdraw, if it knew one (sent as a resolve). */
+  decisionPending: ResolveDecision | null
+  /** DEV-295 F1: the host aborted the race's hook while this prompt was open, which it does when the person answers
+   * its own dialog: the prompt stays tracked until tool.run (allow) or the end of the wait (deny) tells which. */
+  nativeAnswer: boolean
 }
 
 /** What register.ts does next for a prompt: raise it, or nothing (and why, for the log: never prompt text). */
 export type BeginOutcome = { action: 'raise'; entry: PromptEntry } | { action: 'skip'; why: 'duplicate' | 'deduped' }
 
-/** One withdraw to send: by task id, with the reason. */
+/**
+ * One closing to send: by task id, with the reason. When the terminal's own decision is known (`decision`), register.ts
+ * sends `prompt resolve --decision` instead, if the CLI has `session-prompt-resolve`; otherwise the withdraw with
+ * `reason`, as before phase 6. The tracker closes the prompt when it hands one out, so each key closes once.
+ */
 export interface Withdrawal {
   taskId: string
   baseUrl: string
   reason: WithdrawReason
+  decision?: ResolveDecision
 }
 
 /**
@@ -533,7 +744,8 @@ export class PromptTracker {
     const key = promptKey({ kind: p.kind, tool: p.toolName, inputHash: p.inputHash, agentId: p.agentId, nonce: this.nonce, turn: this.turn, occurrence, toolUseId: p.toolUseId })
     const entry: PromptEntry = {
       key, base, kind: p.kind, tool: p.toolName, inputHash: p.inputHash, agentId: p.agentId, toolUseId: p.toolUseId,
-      notificationType: p.notificationType, turn: this.turn, baseUrl, sessionId, phase: 'raising', taskId: null, withdrawPending: null,
+      notificationType: p.notificationType, turn: this.turn, baseUrl, sessionId, phase: 'raising', taskId: null, answerMode: 'inform',
+      withdrawPending: null, decisionPending: null, nativeAnswer: false,
     }
     this.entries.set(key, entry)
     return { action: 'raise', entry }
@@ -557,16 +769,24 @@ export class PromptTracker {
     return announced.some((k) => this.detected.has(`${this.turn}|${p.agentId ?? ''}|${k}`))
   }
 
-  /** The raise printed an open task: record it, and return the withdraw to send now if the prompt already went away. */
-  raised(key: string, taskId: string): Withdrawal | null {
+  /** The prompt under `key`, while it is not closed. */
+  get(key: string): PromptEntry | null {
+    return this.entries.get(key) ?? null
+  }
+
+  /** The raise printed an open task (and the answer mode the server stored): record it, and return the closing to
+   * send now if the prompt already went away. */
+  raised(key: string, taskId: string, answerMode: AnswerMode = 'inform'): Withdrawal | null {
     const e = this.entries.get(key)
     if (!e || e.phase === 'closed') return null
     e.taskId = taskId
+    e.answerMode = answerMode === 'answer' ? 'answer' : 'inform'
     e.phase = 'open'
     if (e.withdrawPending === null) return null
     const reason = e.withdrawPending
+    const decision = e.decisionPending
     this.close(e)
-    return { taskId, baseUrl: e.baseUrl, reason }
+    return { taskId, baseUrl: e.baseUrl, reason, ...(decision ? { decision } : {}) }
   }
 
   /** The raise failed or printed no open task: forget the prompt (the local dialog is unaffected either way). */
@@ -577,33 +797,124 @@ export class PromptTracker {
 
   /** The prompts matched by `match` went away for `reason`: the withdraws to send now (prompts still raising get a
    * pending withdraw, sent when their task id arrives). */
-  withdraw(match: (e: PromptEntry) => boolean, reason: WithdrawReason): Withdrawal[] {
+  withdraw(match: (e: PromptEntry) => boolean, reason: WithdrawReason, decide: (e: PromptEntry) => ResolveDecision | null = () => null): Withdrawal[] {
     const out: Withdrawal[] = []
     for (const e of this.entries.values()) {
       if (e.phase === 'closed' || !match(e)) continue
+      const decision = decide(e)
       if (e.phase === 'raising') {
-        e.withdrawPending ??= reason
+        if (e.withdrawPending === null) {
+          e.withdrawPending = reason
+          e.decisionPending = decision
+        }
         continue
       }
-      out.push({ taskId: e.taskId!, baseUrl: e.baseUrl, reason })
+      out.push({ taskId: e.taskId!, baseUrl: e.baseUrl, reason, ...(decision ? { decision } : {}) })
       this.close(e)
     }
     return out
   }
 
   /**
-   * A tool started running (`tool.run`): its prompt was answered locally. A permission matches by tool, input hash
-   * and agent (H8: PermissionRequest has no tool_use_id), a question or plan by tool_use_id. Notices and elicitations
-   * of the same loop go too: the session moved on.
+   * A tool started running (`tool.run`): its prompt was answered locally, and allowed: a permission granted, a question
+   * answered or a plan approved in the terminal (AC-20: the closing carries decision allow). A permission matches by
+   * tool, input hash and agent (H8: PermissionRequest has no tool_use_id), a question or plan by tool_use_id. Notices
+   * of the same loop go too (the session moved on), with no decision: they ask nothing to allow.
    */
-  toolRan(tool: string, inputHash: string | (() => string), agentId: string | null, toolUseId: string | null): Withdrawal[] {
+  toolRan(tool: string, inputHash: string | (() => string), agentId: string | null, toolUseId: string | null, afterWait: boolean = false): Withdrawal[] {
     // The tool's input is hashed only when an open permission of the same tool and loop could match it.
     let hash = typeof inputHash === 'string' ? inputHash : null
     const hashOfInput = (): string => (hash ??= (inputHash as () => string)())
-    return this.withdraw((e) =>
-      (e.kind === 'permission' && e.tool === tool && e.agentId === agentId && e.inputHash === hashOfInput())
+    const sameTool = (e: PromptEntry): boolean => e.kind === 'permission' && e.tool === tool && e.agentId === agentId
+    // DEV-295 F1: a run of the same tool on the same loop whose input hash does not match (the host may normalise the
+    // input between the request and the run) still closes the prompt as allow when it is the only candidate and its
+    // dialog was answered: the host aborted the race's hook (nativeAnswer), or the session already left the permission
+    // wait (afterWait). A run while the dialog is still up is never this prompt's allow.
+    const candidates = [...this.entries.values()].filter((e) => e.phase !== 'closed' && sameTool(e))
+    const only = candidates.length === 1 ? candidates[0]! : null
+    const loose = only !== null && (only.nativeAnswer || afterWait) && only.inputHash !== hashOfInput() ? only.key : null
+    const ran = (e: PromptEntry): boolean =>
+      (sameTool(e) && (e.key === loose || e.inputHash === hashOfInput()))
       || ((e.kind === 'question' || e.kind === 'plan') && toolUseId !== null && e.toolUseId === toolUseId)
-      || (e.kind === 'notice' && e.agentId === agentId), 'answered_locally')
+    return this.withdraw((e) => ran(e) || (e.kind === 'notice' && e.agentId === agentId), 'answered_locally',
+      (e) => (e.kind === 'notice' ? null : 'allow'))
+  }
+
+  /** The main loop's permission prompts that are not closed (raising or open): the candidates a terminal deny can be
+   * attributed to. */
+  private mainPermissions(): PromptEntry[] {
+    return [...this.entries.values()].filter((e) => e.phase !== 'closed' && e.kind === 'permission' && e.agentId === null)
+  }
+
+  /**
+   * `classic.Interrupt` with reason `permission_denied`: the person refused a permission in the terminal. The deny is
+   * attributed only when exactly one main-loop permission prompt is open (AC-20, G-26); every other open prompt (and
+   * every prompt, when there are zero or several candidates) is withdrawn `answered_locally` as before phase 6.
+   */
+  permissionDenied(): Withdrawal[] {
+    const candidates = this.mainPermissions()
+    const denied = candidates.length === 1 ? candidates[0]!.key : null
+    return this.withdraw(() => true, 'answered_locally', (e) => (e.key === denied ? 'deny' : null))
+  }
+
+  /**
+   * The session stopped waiting on a permission prompt while `key` (solePermissionKey) was the only permission prompt
+   * open, of any loop, and `PERMISSION_SETTLE_MS` later no `tool.run` has closed it: the person said no (DEC-11 settle
+   * detection; a native No raises no PermissionDenied). `inconclusive` (the session waits on a permission again, or the
+   * prompt's loop ran the same tool with an input the prompt's hash does not match) attributes nothing: tool.run, an
+   * interrupt or the turn's end closes the prompt, as before.
+   */
+  permissionSettled(key: string, inconclusive: boolean): Withdrawal[] {
+    if (inconclusive) return []
+    return this.withdraw((e) => e.key === key && e.kind === 'permission', 'answered_locally', () => 'deny')
+  }
+
+  /** DEV-295 F1: the key of the one permission prompt not closed, of any loop (a subagent's included), when there is
+   * exactly one; else null. Settle detection attributes the end of a permission wait to it (permissionSettled). */
+  solePermissionKey(): string | null {
+    const open = [...this.entries.values()].filter((e) => e.phase !== 'closed' && e.kind === 'permission')
+    return open.length === 1 ? open[0]!.key : null
+  }
+
+  /**
+   * DEV-295 F1: the host aborted the race's hook for `key`, which it does when the person answers its own dialog (probe
+   * R2). The prompt stays open and tracked: tool.run closes it as allow (toolRan), nativeSettled as deny when the wait
+   * ended with no run. False when the prompt is no longer open (it closed for another reason first).
+   */
+  nativeAnswered(key: string): boolean {
+    const e = this.entries.get(key)
+    if (!e || e.phase !== 'open') return false
+    e.nativeAnswer = true
+    return true
+  }
+
+  /**
+   * PERMISSION_SETTLE_MS after a native answer aborted the race (nativeAnswered) the prompt is still open, so no tool.run
+   * allowed it: the person said no (a native No raises no PermissionDenied, probe R). `inconclusive` (the session still
+   * waits on a permission prompt, or the same tool ran on the same loop meanwhile and could not be matched) attributes
+   * nothing: tool.run, settle detection, an interrupt or the turn's end closes it.
+   */
+  nativeSettled(key: string, inconclusive: boolean): Withdrawal[] {
+    if (inconclusive) return []
+    return this.withdraw((e) => e.key === key && e.nativeAnswer, 'answered_locally', () => 'deny')
+  }
+
+  /**
+   * An outermost `tool.call` came back refused (`{deny}`) for a call with an open main-loop permission prompt of the
+   * same tool and input: that prompt was answered No in the terminal. An exact match by call, so no candidate count is
+   * needed; a subagent's prompt is left to the turn's end.
+   */
+  toolDenied(tool: string, inputHash: string | (() => string), agentId: string | null): Withdrawal[] {
+    if (agentId !== null) return []
+    let hash = typeof inputHash === 'string' ? inputHash : null
+    const hashOfInput = (): string => (hash ??= (inputHash as () => string)())
+    return this.withdraw((e) => e.kind === 'permission' && e.agentId === null && e.tool === tool && e.inputHash === hashOfInput(),
+      'answered_locally', () => 'deny')
+  }
+
+  /** Whether an open main-loop permission prompt of `tool` exists (so a tool.call result is worth hashing). */
+  hasMainPermission(tool: string): boolean {
+    return this.mainPermissions().some((e) => e.tool === tool)
   }
 
   /** `classic.ElicitationResult`: the person answered an elicitation in the terminal (accept, decline or cancel); it
@@ -634,6 +945,13 @@ export class PromptTracker {
   /** The turn was aborted (`turn.abort`, `classic.Interrupt`) or stopped (`classic.Stop`): every open prompt goes. */
   everything(reason: WithdrawReason): Withdrawal[] {
     return this.withdraw(() => true, reason)
+  }
+
+  /** The race settled `key` itself (DEV-295 phase 7: a web answer, or a pane click it resolved): close it with no
+   * withdrawal, so a later tool.run, interrupt or turn end never closes it a second time. */
+  settled(key: string): void {
+    const e = this.entries.get(key)
+    if (e) this.close(e)
   }
 
   /** The session ends: every prompt is closed here (the caller withdraws them all by session in one call). */

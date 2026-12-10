@@ -27,7 +27,7 @@ import {
   QUESTIONS_TIMEOUT_MS, WORK_ITEM_QUESTIONS_FEATURE, desiredSubscriptions, questionsArgv,
   PRESETS_REPORT_AFTER, presetsRetryDelayMs, presetsWriteToastText,
   AUTO_WATCH_TOOLS, unwatchedByUser, workItemOfToolCall, type PositionProbeOutcome,
-  promptRaiseArgv, promptWithdrawArgv, promptWithdrawSessionArgv,
+  promptRaiseArgv, promptResolveArgv, promptWithdrawArgv, promptWithdrawSessionArgv, promptWaitArgv, controlsArgv,
 } from './supervision.ts'
 import {
   HealOnReady, RESTORING_TICK_MS, SUPERVISE_TICK_MS, hasTroubleLine, hubAfter, hubSpawned, hubTroubled, hubView, nextAfterExit, rearmVerdict,
@@ -35,11 +35,19 @@ import {
   type HubSignal, type HubState,
 } from './supervise-core.ts'
 import {
-  PromptTracker, RAISE_PROCESS_SLACK_MS, SESSION_PROMPT_FEATURE, WITHDRAW_TIMEOUT_MS, canonicalJson,
-  envelopeInput, fromElicitation, fromNotification, fromPermissionRequest, fromPreToolUse, hashOf, newNonce,
-  parsePromptsState, parseRaiseResult, promptGate, promptTarget, raiseMayHaveLanded, raiseRequest, raiseStdin, sessionIdFromTranscript,
-  sessionIdOf, withRaise, type DetectedPrompt, type PromptsState, type Withdrawal, type WithdrawReason,
+  CheckLedger, PERMISSION_SETTLE_MS, PromptTracker, RAISE_PROCESS_SLACK_MS, RESOLVE_RETRY_DELAYS_MS, RESOLVE_TIMEOUT_MS,
+  SESSION_PROMPT_FEATURE, SESSION_PROMPT_RESOLVE_FEATURE, WITHDRAW_TIMEOUT_MS, canonicalJson, checkFactsOf, engineRulesOf,
+  envelopeInput, fromElicitation, fromNotification, fromPermissionRequest, fromPreToolUse, hashOf, managedRuleOf, newNonce,
+  parsePromptsState, parseRaiseOutcome, promptGate, promptTarget, raiseMayHaveLanded, raiseRequest, raiseStdin, refusedResult, resolveShouldRetry,
+  sessionIdFromTranscript, sessionIdOf, withRaise, type CheckFacts, type DetectedPrompt, type EngineRule, type PromptsState,
+  type RaiseOutcome, type ResolveDecision, type Withdrawal, type WithdrawReason,
 } from './prompts.ts'
+import {
+  CONTROLS_REFRESH_MS, CONTROLS_RETRY_MS, CONTROLS_TIMEOUT_MS, PANE_PLACE_CHECK_MS, RACE_RESOLVE_TIMEOUT_MS, answerBackOf,
+  decidedPreToolUse, paneRows,
+  questionTextsOf, race, raceGate, raceRaiseBoundMs, readResolve, type PaneView, type RaceDecision, type RacePort, type RacePrompt,
+  type WaitHandle,
+} from './race.ts'
 import {
   POSITION_PROBE_TIMEOUT_MS, STALE_PROBE_MS, afterProbe, afterRearm, canRespawnFeed, classifyProbe, isConclusive, positionProbeArgv,
   nextProbeDelayMs, probeTrigger, rewatchFields, turnProbeDue, type ProbeWhy,
@@ -220,6 +228,11 @@ function restoringFields(): Pick<Run, 'feedHub' | 'probeFailures' | 'pollFailing
 }
 
 /** Who armed a watch (`manual` for anything saved before DEV-176 phase 4). */
+/** DEV-295: the toolRuns key of `tool` on a loop (the main loop's agent id is null). */
+function toolRunKey(agentId: string | null, tool: string): string {
+  return `${agentId ?? ''}|${tool}`
+}
+
 function originOf(run: Run): WatchOrigin {
   return run.entry.origin === 'auto' ? 'auto' : 'manual'
 }
@@ -266,6 +279,9 @@ function itemSlug(run: Run): string {
 
 type Cli = { ok: boolean; reason: string; exe: string | null; version: string | null; features: string[] }
 
+/** DEV-295 phase 7: a prompt raised in answer mode for a race: its key, where it went, and the raise to await. */
+type RaceStart = { key: string; baseUrl: string; outcome: Promise<RaiseOutcome | null> }
+
 /** The host-calling operations the session.start hook builds; the other hooks call these. */
 type Ops = {
   watch: (runId: string, baseUrl: unknown, lastToken?: string | null) => Promise<Run>
@@ -299,14 +315,21 @@ type Ops = {
   shutdown: () => Promise<void>
   /** Restart every running watch child so it picks up the new transcript path (DEV-172). */
   respawnWatches: () => void
-  /** DEV-282: gate a detected host prompt and, when it passes, raise it in the background (never awaited). */
-  raisePrompt: (p: DetectedPrompt) => void
+  /** DEV-282: gate a detected host prompt and, when it passes, raise it in the background (never awaited). DEV-295
+   * phase 7: with `wantRace`, and only when raceGate passes, it asks for answer mode and hands back the raise to await
+   * (RaceStart); otherwise null, and the hook waits on nothing. */
+  raisePrompt: (p: DetectedPrompt, wantRace?: boolean) => RaceStart | null
+  /** DEV-295 phase 7: await the raise (bounded) and, for a stored answer mode, race the pane against the web. The
+   * decision to return from the hook, or null (the host's dialog decides). Never throws. */
+  raceRaised: (start: RaceStart, signal: AbortSignal, prompt: RacePrompt, tool: string | null) => Promise<RaceDecision | null>
   /** DEV-282: send these withdraws in the background (detached, never awaited by a hook). */
   withdrawPrompts: (list: readonly Withdrawal[]) => void
   /** DEV-282: withdraw every prompt this Claude session raised (session end), in the background (never awaited). */
   withdrawSession: (reason: WithdrawReason) => void
   /** DEV-282: the Claude session switched within this load: withdraw what the previous one raised, in the background. */
   promptSessionChanged: (previous: string) => void
+  /** DEV-295: the session stopped waiting on a permission prompt: settle detection on the session's own timer. */
+  permissionWaitEnded: () => void
 }
 
 export const register: Register = (on, options) => {
@@ -359,6 +382,29 @@ export const register: Register = (on, options) => {
   let promptsState: PromptsState | null = null
   /** Set once session.start withdrew what an earlier load left open; nothing is raised before (AC-33). */
   let promptsReady = false
+  /** DEV-295 phase 6: the recent `tool.check` asks, so a forwarded permission carries a managedRule read from its own
+   * verdict (the PermissionRequest payload has no rule source; DEC-11). */
+  const checks = new CheckLedger()
+  /** DEV-295 phase 6: the session is `waiting` on a permission prompt (session.state); leaving it with no `tool.run`
+   * for the one open main-loop permission means the person said no (settle detection, DEC-11). */
+  let waitingOnPermission = false
+  /** DEV-295 phase 6: how often each tool started on each loop (tool.run, keyed by toolRunKey), so settle detection
+   * never reads an allow whose input hash did not match as a deny. */
+  const toolRuns = new Map<string, number>()
+  /** DEV-295 phase 6: task ids a resolve was sent for, so each prompt is resolved at most once in this load (AC-20). */
+  const resolvedTasks = new Set<string>()
+  /** DEV-295 phase 6: set at session end, so pending resolve retries stop (they never outlive the session). */
+  let resolvesStopped = false
+  /** DEV-295 phase 7: the org's answer-back control per base URL (`devorch controls get --json`), with when it was read;
+   * `on` null means it could not be told, which counts as off. */
+  const answerBack = new Map<string, { on: boolean | null; at: number }>()
+  /** DEV-295 phase 7: a race is running (one pane at a time; a second prompt meanwhile is raised inform). */
+  let raceBusy = false
+  /** DEV-295 phase 7: the running race by task id, aborted when the tracker closes its prompt for any other reason (a
+   * native answer, the turn's end or abort, a new prompt typed) or the session ends. */
+  const races = new Map<string, AbortController>()
+  /** DEV-295 phase 7: what the race's pane shows while it is open (read by its `ui.render` hook). */
+  let paneView: PaneView | null = null
   /** Run ids a run watch announced as finished (finishRun, its one writer), newest last, at most MAX_ANNOUNCED: a work
    * item's terminal line arriving after that watch ended is the run watch's, not a second toast (DEC-3). */
   let announcedTerminals: string[] = []
@@ -2204,8 +2250,8 @@ export const register: Register = (on, options) => {
     // closure's `$` in the background. The prompt text reaches only the raise child's stdin; the log gets the kind,
     // the exit code and nothing else (AC-35).
 
-    function raisePrompt(p: DetectedPrompt): void {
-      if (!promptsReady) return
+    function raisePrompt(p: DetectedPrompt, wantRace: boolean = false): RaceStart | null {
+      if (!promptsReady) return null
       const sessionId = promptSessionId ?? sessionIdFromTranscript(transcriptPath)
       const target = promptTarget([...runs.values()].map((r) => ({
         kind: r.entry.kind,
@@ -2216,12 +2262,12 @@ export const register: Register = (on, options) => {
       })))
       const gate = promptGate({ attached: target !== null, features: cli.features, settings: settings.prompts, kind: p.kind, sessionKnown: sessionId !== null })
       const exe = cli.exe
-      if (!gate.forward || target === null || sessionId === null || !exe) return
+      if (!gate.forward || target === null || sessionId === null || !exe) return null
       // Keyed by the session it is raised in, so a later session switch withdraws exactly its own prompts.
       const begun = prompts.begin(p, target.baseUrl, sessionId)
       if (begun.action === 'skip') {
         log('-', 'prompt-skip', { why: `${p.kind} ${begun.why}` })
-        return
+        return null
       }
       const key = begun.entry.key
       let argv: string[]
@@ -2229,32 +2275,49 @@ export const register: Register = (on, options) => {
         argv = promptRaiseArgv(exe, target.baseUrl)
       } catch {
         prompts.raiseFailed(key)
-        return
+        return null
       }
-      const stdin = raiseStdin(raiseRequest(p, key, sessionId, target))
+      // DEV-295 phase 7 (AC-22): ask for answer mode, and hand the raise back for the hook to await, only when the CLI can
+      // resolve, the org's AnswerBack control is on and this is a main-loop permission, question or plan with no other
+      // race running. Otherwise the raise stays in the background and the hook waits on nothing.
+      const racing = wantRace && raceGate({
+        features: cli.features, answerBack: answerBackFor(target.baseUrl), kind: p.kind, agentId: p.agentId, busy: raceBusy,
+      })
+      if (racing) raceBusy = true
+      let settleOutcome: (o: RaiseOutcome | null) => void = () => {}
+      const outcome = new Promise<RaiseOutcome | null>((resolve) => {
+        settleOutcome = resolve
+      })
+      // The permission's own tool.check verdict, read now (the ledger forgets old asks); the rest of managedRule is read
+      // in the background below, so the hook that called this never waits on it.
+      const check = p.kind === 'permission' ? checks.take(p.toolName, p.agentId, p.inputHash) : null
       notePromptSession(sessionId, target.baseUrl)
       log('-', 'prompt-raise', { why: p.kind })
       // A raise the CLI gave up on (exit 69, or no exit) may still have been stored by the server: retry it once (the
       // raise is idempotent on session and key and answers with the stored task id), so the prompt's own withdraw
       // triggers can close it. If the retry fails too, the session-wide withdraw (session end, reload) still names
       // this session, and the informational TTL is the backstop.
-      const attempt = (retry: boolean): void => {
+      const attempt = (retry: boolean, stdin: string): void => {
         const failed = (exitCode: number | null): void => {
           if (!retry && raiseMayHaveLanded(exitCode)) {
             log('-', 'prompt-raise-retry', { why: p.kind, exitCode })
-            attempt(true)
+            attempt(true, stdin)
             return
           }
           prompts.raiseFailed(key)
+          settleOutcome(null)
         }
         try {
           void $.process.run(argv, { stdin, timeoutMs: settings.prompts.raiseTimeoutMs + RAISE_PROCESS_SLACK_MS }).then(
             (r) => {
-              const taskId = r.exitCode === 0 ? parseRaiseResult(r.stdout) : null
+              // The stored answer mode rides the result; a CLI or server that prints none means inform (AC-21).
+              const raised = r.exitCode === 0 ? parseRaiseOutcome(r.stdout) : null
+              const taskId = raised?.taskId ?? null
               log('-', taskId ? 'prompt-raised' : 'prompt-raise-failed', { why: p.kind, exitCode: r.exitCode })
-              if (taskId === null) return failed(r.exitCode)
-              const late = prompts.raised(key, taskId)
+              if (raised === null) return failed(r.exitCode)
+              const late = prompts.raised(key, raised.taskId, raised.answerMode)
               if (late) withdrawPrompts([late])
+              settleOutcome(raised)
             },
             () => {
               log('-', 'prompt-raise-failed', { why: p.kind, exitCode: null })
@@ -2263,12 +2326,300 @@ export const register: Register = (on, options) => {
           )
         } catch {
           prompts.raiseFailed(key)
+          settleOutcome(null)
         }
       }
-      attempt(false)
+      // managedRule fails closed: a rules read that throws, or anything it cannot tell, sends true (DEC-11).
+      const send = (managed: boolean): void =>
+        attempt(false, raiseStdin(raiseRequest(p, key, sessionId, target, managed, racing ? 'answer' : 'inform')))
+      void managedRuleFor(p, check).then(send, () => send(true))
+      return racing ? { key, baseUrl: target.baseUrl, outcome } : null
     }
 
+    // ---- the web-answer race (DEV-295 phase 7, R1): only for a raise stored in answer mode --------------------------
+
+    /** The org's AnswerBack control for `baseUrl` as last read (null: not known, which counts as off); a read older
+     * than CONTROLS_REFRESH_MS is renewed in the background, so a hook never waits on it. */
+    function answerBackFor(baseUrl: string): boolean | null {
+      const known = answerBack.get(baseUrl)
+      if (!known || now() - known.at > CONTROLS_REFRESH_MS) void refreshAnswerBack(baseUrl)
+      return known?.on ?? null
+    }
+
+    const controlsReading = new Set<string>()
+
+    /** `devorch controls get --json` for `baseUrl`: the org's sessionPrompts.answerBack. Only with a CLI that can resolve
+     * (no race is possible without it). A read that cannot tell counts as off and is tried again after
+     * CONTROLS_RETRY_MS. */
+    async function refreshAnswerBack(baseUrl: string): Promise<void> {
+      const exe = cli.exe
+      if (!exe || controlsReading.has(baseUrl) || !cli.features.includes(SESSION_PROMPT_RESOLVE_FEATURE)) return
+      controlsReading.add(baseUrl)
+      // Not named `on`: that would shadow register's `on` parameter, which the host refuses to load.
+      let enabled: boolean | null = null
+      let exitCode: number | null = null
+      try {
+        const r = await $.process.run(controlsArgv(exe, baseUrl), { timeoutMs: CONTROLS_TIMEOUT_MS })
+        exitCode = r.exitCode
+        enabled = r.exitCode === 0 ? answerBackOf(r.stdout) : null
+      } catch {
+        enabled = null
+      } finally {
+        controlsReading.delete(baseUrl)
+      }
+      answerBack.set(baseUrl, { on: enabled, at: enabled === null ? now() - CONTROLS_REFRESH_MS + CONTROLS_RETRY_MS : now() })
+      const state = enabled === null ? 'unknown' : enabled ? 'answer-back' : 'inform'
+      log('-', 'controls', { why: state, exitCode })
+    }
+
+    /** Withdraw one prompt by key (raising or open), in the background. */
+    function withdrawKey(key: string, reason: WithdrawReason): void {
+      withdrawPrompts(prompts.withdraw((e) => e.key === key, reason))
+    }
+
+    async function raceRaised(start: RaceStart, signal: AbortSignal, prompt: RacePrompt, tool: string | null): Promise<RaceDecision | null> {
+      try {
+        // AC-22: the hook waits on the raise at most min(raiseTimeoutMs, 3 s) plus the CLI's start. Past it there is no
+        // race, and a raise that still lands in answer mode is withdrawn (no_race): nothing would wait on it.
+        let timer: Timer | null = null
+        const bound = raceRaiseBoundMs(settings.prompts.raiseTimeoutMs)
+        const first = await Promise.race([
+          start.outcome,
+          new Promise<'timeout'>((resolve) => {
+            timer = $.clock.after(bound, () => resolve('timeout'))
+          }),
+        ])
+        ;(timer as Timer | null)?.cancel()
+        if (first === 'timeout') {
+          log('-', 'race-raise-timeout', { why: prompt.kind })
+          void start.outcome.then((late) => {
+            if (late?.answerMode === 'answer') withdrawKey(start.key, 'no_race')
+          })
+          return null
+        }
+        const exe = cli.exe
+        if (first === null || first.answerMode !== 'answer' || !exe || signal.aborted) return null
+        // The prompt may have closed while the raise ran (a native answer, an abort): then there is nothing to race.
+        const entry = prompts.get(start.key)
+        if (!entry || entry.phase !== 'open' || entry.taskId !== first.taskId) return null
+        const taskId = first.taskId
+        const ctl = new AbortController()
+        const onOuter = (): void => ctl.abort()
+        races.set(taskId, ctl)
+        signal.addEventListener('abort', onOuter, { once: true })
+        // The prompt's tool runs on its loop so far: a run after this, even one tool.run could not match, is never read
+        // as a native deny (nativeAnswered).
+        const runKey = entry.tool ? toolRunKey(entry.agentId, entry.tool) : null
+        const runsAtRace = runKey !== null ? toolRuns.get(runKey) ?? 0 : 0
+        try {
+          const result = await race(prompt, racePort(exe, taskId, start.baseUrl, start.key), ctl.signal, tool)
+          // A web answer or a pane click the race resolved closes the prompt here; nothing else closes it again.
+          if (result.end === 'web' || result.end === 'pane') {
+            prompts.settled(start.key)
+            resolvedTasks.add(taskId)
+          } else if (result.end === 'aborted' && signal.aborted) {
+            // DEV-295 F1: the host aborted the hook, which it does when the person answers its own dialog (probe R2).
+            // The prompt stays tracked: tool.run closes it as allow; with no run once the wait is over, it is a deny.
+            nativeAnswered(start.key, runsAtRace)
+          }
+          return result.decision
+        } finally {
+          races.delete(taskId)
+          signal.removeEventListener('abort', onOuter)
+        }
+      } catch {
+        return null
+      } finally {
+        raceBusy = false
+      }
+    }
+
+    /** DEV-295 F1: a native answer aborted the race for `key`. PERMISSION_SETTLE_MS later, a prompt still open (no
+     * tool.run allowed it) is the terminal's deny, unless the session still waits on a permission prompt or the same
+     * tool ran on the prompt's loop since the race began (`runsBefore`: an allow the hash could not match): then the
+     * other closings decide. */
+    function nativeAnswered(key: string, runsBefore: number): void {
+      const entry = prompts.get(key)
+      if (!entry || !prompts.nativeAnswered(key) || !entry.tool) return
+      const runKey = toolRunKey(entry.agentId, entry.tool)
+      log('-', 'prompt-native', { why: entry.kind })
+      $.clock.after(PERMISSION_SETTLE_MS, () => {
+        try {
+          withdrawPrompts(prompts.nativeSettled(key, waitingOnPermission || (toolRuns.get(runKey) ?? 0) !== runsBefore))
+        } catch {
+          // the turn's end or an interrupt still closes it
+        }
+      })
+    }
+
+    /** Settle detection (DEC-11): the session left a permission wait. The one permission prompt still open, of any loop,
+     * is the terminal's deny when no tool.run closed it PERMISSION_SETTLE_MS later, unless the session waits on a
+     * permission again or the same tool ran on its loop meanwhile (an allow the hash could not match). */
+    function permissionWaitEnded(): void {
+      const key = prompts.solePermissionKey()
+      const entry = key !== null ? prompts.get(key) : null
+      if (key === null || !entry?.tool) return
+      const runKey = toolRunKey(entry.agentId, entry.tool)
+      const runsBefore = toolRuns.get(runKey) ?? 0
+      $.clock.after(PERMISSION_SETTLE_MS, () => {
+        try {
+          const ranSince = (toolRuns.get(runKey) ?? 0) !== runsBefore
+          withdrawPrompts(prompts.permissionSettled(key, waitingOnPermission || ranSince))
+        } catch {
+          // observed only
+        }
+      })
+    }
+
+    /** The race's port over the hook's `$` (pane, wait child, resolve) and this closure (withdraw, retries, log). */
+    function racePort(exe: string, taskId: string, baseUrl: string, key: string): RacePort {
+      return {
+        openPane: async (view) => {
+          paneView = view
+          try {
+            // No `focus` (DEV-295 F3): the host's own dialog keeps the keyboard, so the person can still answer it from
+            // the keys while the pane is up; the pane takes a click, or the keys once the person moves to it.
+            const waiting = $.ui.open({ id: 'devorch-prompt', title: view.title, closeOnEscape: true, rows: paneRows(view), wait: true })
+            // A pane opened from a hook is unasked, so a narrow terminal keeps it open but undrawn: nobody could press
+            // it (and a question's own dialog waits behind this hook), so it counts as not placed and is closed.
+            let unplaced = false
+            void $.clock.sleep(PANE_PLACE_CHECK_MS).then(async () => {
+              if (paneView !== view) return
+              const pane = (await $.ui.panes()).find((x) => x.id === 'devorch-prompt')
+              if (pane && !pane.isPlaced) {
+                unplaced = true
+                await $.ui.close({ id: 'devorch-prompt', value: 'unplaced' })
+              }
+            }).catch(() => {})
+            const opened = await waiting
+            if (!opened.isPlaced || unplaced) return null
+            // The person's own close (Escape) carries no value: the terminal's dialog, as "Answer in the full dialog".
+            return typeof opened.value === 'string' ? opened.value : 'dialog'
+          } catch {
+            return null
+          } finally {
+            paneView = null
+          }
+        },
+        closePane: async (value) => {
+          try {
+            await $.ui.close({ id: 'devorch-prompt', value })
+          } catch {
+            // not open, or the hook's `$` is gone: nothing to close
+          }
+        },
+        startWait: (seconds): WaitHandle => {
+          let child: ReturnType<EngineInterface['process']['spawn']> | null = null
+          let killed = false
+          const done = (async (): Promise<{ exitCode: number | null; stdout: string | null }> => {
+            let stdout = ''
+            try {
+              child = $.process.spawn({ argv: promptWaitArgv(exe, taskId, baseUrl, null, seconds) })
+              for (;;) {
+                const piece = await child.next()
+                if (piece.done) return { exitCode: killed ? null : piece.value.code, stdout }
+                if (piece.value.stream === 'stdout' && stdout.length < 65_536) stdout += piece.value.text
+              }
+            } catch {
+              return { exitCode: null, stdout: null }
+            }
+          })()
+          return {
+            done,
+            kill: () => {
+              killed = true
+              try {
+                void Promise.resolve(child?.return(undefined)).catch(() => {})
+              } catch {
+                // already ended
+              }
+            },
+          }
+        },
+        resolve: async (decision: ResolveDecision) => {
+          try {
+            const r = await $.process.run(promptResolveArgv(exe, taskId, decision, baseUrl), { timeoutMs: RACE_RESOLVE_TIMEOUT_MS })
+            log('-', 'race-resolve', { why: decision, exitCode: r.exitCode })
+            const read = readResolve(r.exitCode, r.stdout)
+            if (!resolveShouldRetry(r.exitCode)) resolvedTasks.add(taskId)
+            return read
+          } catch {
+            log('-', 'race-resolve', { why: decision, exitCode: null })
+            return { exitCode: null, disposition: null }
+          }
+        },
+        resolveLater: (decision) => resolvePrompt({ taskId, baseUrl, reason: 'answered_locally', decision }),
+        withdraw: (reason) => withdrawKey(key, reason),
+        log: (event, detail) => {
+          // Race events and enums only (race.ts never passes prompt text).
+          const raceWhy = detail ? `${event} ${detail}` : event
+          log('-', 'race', { why: raceWhy })
+        },
+      }
+    }
+
+    /** The payload's managed_rule for `p` (managedRuleOf): the engine's rules are read only when the verdict named a rule,
+     * or for a question or plan (raised before their verdict). Never throws into a hook; unknown is true. */
+    async function managedRuleFor(p: DetectedPrompt, check: CheckFacts | null): Promise<boolean> {
+      const needsRules = (p.kind === 'permission' && check !== null && check.rule !== null) || p.kind === 'question' || p.kind === 'plan'
+      let rules: EngineRule[] | null = null
+      if (needsRules) {
+        try {
+          rules = engineRulesOf((await $.state.get({ plugin: 'engine', key: 'rules' })).value)
+        } catch {
+          rules = null
+        }
+      }
+      return managedRuleOf(p.kind, p.toolName, check, rules)
+    }
+
+    /** Close each prompt in `list` in the background: a resolve when the terminal's decision is known and the CLI has
+     * `session-prompt-resolve` (AC-20), else the withdraw with its reason, as before phase 6. */
     function withdrawPrompts(list: readonly Withdrawal[]): void {
+      const canResolve = cli.features.includes(SESSION_PROMPT_RESOLVE_FEATURE)
+      const plain: Withdrawal[] = []
+      for (const w of list) {
+        // A race on this prompt ends: closed for any other reason (a native answer, the turn's end), its pane closes
+        // and its wait child is killed (DEC-11 phase 7).
+        races.get(w.taskId)?.abort()
+        if (w.decision && canResolve) resolvePrompt(w)
+        else plain.push(w)
+      }
+      sendWithdraws(plain)
+    }
+
+    /** `prompt resolve <taskId> --decision allow|deny`, in the background, once per prompt, retried a bounded number of
+     * times only while the platform could not be reached (resolveShouldRetry); never awaited by a hook. */
+    function resolvePrompt(w: Withdrawal): void {
+      const exe = cli.exe
+      const decision = w.decision
+      if (!exe || !decision || resolvedTasks.has(w.taskId)) return
+      let argv: string[]
+      try {
+        argv = promptResolveArgv(exe, w.taskId, decision, w.baseUrl)
+      } catch {
+        return
+      }
+      resolvedTasks.add(w.taskId)
+      const attempt = (n: number): void => {
+        if (resolvesStopped) return
+        log('-', 'prompt-resolve', { why: decision })
+        const settle = (exitCode: number | null): void => {
+          log('-', exitCode === 0 ? 'prompt-resolved' : 'prompt-resolve-failed', { why: decision, exitCode })
+          const delay = RESOLVE_RETRY_DELAYS_MS[n]
+          if (!resolveShouldRetry(exitCode) || delay === undefined || resolvesStopped) return
+          $.clock.after(delay, () => attempt(n + 1))
+        }
+        try {
+          void $.process.run(argv, { timeoutMs: RESOLVE_TIMEOUT_MS }).then((r) => settle(r.exitCode), () => settle(null))
+        } catch {
+          settle(null)
+        }
+      }
+      attempt(0)
+    }
+
+    function sendWithdraws(list: readonly Withdrawal[]): void {
       const exe = cli.exe
       if (!exe) return
       for (const w of list) {
@@ -2329,6 +2680,8 @@ export const register: Register = (on, options) => {
     }
 
     async function shutdown(): Promise<void> {
+      resolvesStopped = true
+      for (const ctl of races.values()) ctl.abort()
       settingsPoll?.cancel()
       updatePoll?.cancel()
       settingsPending?.cancel()
@@ -2437,7 +2790,8 @@ export const register: Register = (on, options) => {
 
     ops = {
       watch, watchWorkItem, autoAttach, autoWatchSlug, probe, ensureCli, unwatch, firstSignal, evaluateAll, answer, claim, mainTurnStarted, setToggle, redraw,
-      shutdown, respawnWatches, rewatch, probeAfterTurn, raisePrompt, withdrawPrompts, withdrawSession, promptSessionChanged,
+      shutdown, respawnWatches, rewatch, probeAfterTurn, raisePrompt, raceRaised, withdrawPrompts, withdrawSession, promptSessionChanged,
+      permissionWaitEnded,
     }
 
     let settingsPoll: Timer | null = null
@@ -2525,6 +2879,8 @@ export const register: Register = (on, options) => {
       // The CLI resolves every setting (files, plugin options, env); the mod only reads the view (DEV-112 K12).
       await refreshSettings()
       for (const w of settings.warnings) $.ui.toast(w)
+      // DEV-295 phase 7: learn the org's AnswerBack control early, so the first prompt can already race (background).
+      if (settings.apiBase) void refreshAnswerBack(settings.apiBase)
       settingsPoll = $.clock.every(SETTINGS_POLL_MS, () => void checkSettingsFiles())
       // The channel is known now (config get); the daily check may also finish while the session runs.
       await refreshUpdateNotice()
@@ -2650,6 +3006,11 @@ export const register: Register = (on, options) => {
   //
   // Every hook here returns the host's own result (next(e)) unchanged and never waits on a devorch child (AC-36, AC-7):
   // raisePrompt and withdrawPrompts only start background children. Nothing in these hooks can throw into the host.
+  //
+  // DEV-295 phase 7 is the one exception, and only with AnswerBack on (AC-22): an undecided main-loop permission,
+  // question or plan is raised in answer mode, the hook awaits the raise (bounded) and, when the server stored answer
+  // mode, races its pane against the web (race.ts). Every path but a web answer or a pane click returns the host's own
+  // result, so its dialog decides.
 
   /** The Claude session id from any classic event (or session.end) that carries one (H7: not PreToolUse). The latest
    * one wins: a /clear or /resume inside one load switches the session, and the previous session's prompts go. */
@@ -2661,11 +3022,12 @@ export const register: Register = (on, options) => {
     if (previous !== null) ops?.promptSessionChanged(previous)
   }
 
-  /** A detected host prompt: note it for the notice dedupe, then let the gate decide whether to raise it. */
-  function forwardPrompt(p: DetectedPrompt | null): void {
-    if (p === null) return
+  /** A detected host prompt: note it for the notice dedupe, then let the gate decide whether to raise it. With
+   * `wantRace` (an undecided permission, question or plan) the raise may come back to race (RaceStart), else null. */
+  function forwardPrompt(p: DetectedPrompt | null, wantRace: boolean = false): RaceStart | null {
+    if (p === null) return null
     prompts.noteDetected(p)
-    ops?.raisePrompt(p)
+    return ops?.raisePrompt(p, wantRace) ?? null
   }
 
   function forwardWithdrawals(list: Withdrawal[]): void {
@@ -2675,13 +3037,24 @@ export const register: Register = (on, options) => {
   // Permission: only a request no lower hook or rule decided is a prompt for the person (TQ-15, H5, H6, AC-38).
   on('classic.PermissionRequest', async ($, e, next) => {
     const result = await next(e)
+    let start: RaceStart | null = null
+    let tool: string | null = null
     try {
       learnSessionId(e)
       const decided = typeof result === 'object' && result !== null && (result as { decision?: unknown }).decision !== undefined
-      if (!decided) forwardPrompt(fromPermissionRequest(e))
+      if (!decided) {
+        const p = fromPermissionRequest(e)
+        tool = p?.toolName ?? null
+        start = forwardPrompt(p, true)
+      }
     } catch {
       // the local dialog is unaffected
     }
+    if (start === null || !ops) return result
+    // DEV-295 phase 7: answer mode. Allow once or deny only, never a lasting rule (no updatedPermissions).
+    const decision = await ops.raceRaised(start, next.signal, { kind: 'permission' }, tool)
+    if (decision?.kind === 'allow') return { decision: { behavior: 'allow' } }
+    if (decision?.kind === 'deny') return { decision: { behavior: 'deny', message: decision.message } }
     return result
   })
 
@@ -2689,12 +3062,28 @@ export const register: Register = (on, options) => {
   // tool.call envelope with no session_id (H7), so the session id comes from the other events.
   // Literal names (PRE_TOOL_USE_TOOLS), so the host sees the matcher statically; fromPreToolUse checks them again.
   on('classic.PreToolUse', { tool: ['AskUserQuestion', 'ExitPlanMode'] }, async ($, e, next) => {
+    const result = await next(e)
+    let start: RaceStart | null = null
+    let prompt: RacePrompt | null = null
+    let input: Record<string, unknown> = {}
     try {
-      forwardPrompt(fromPreToolUse(e))
+      const p = fromPreToolUse(e)
+      if (p !== null) {
+        input = envelopeInput(e)
+        prompt = p.kind === 'question' ? { kind: 'question', questions: questionTextsOf(input) } : { kind: 'plan' }
+      }
+      // DEV-295 phase 7: race only a call no lower hook decided (AC-10).
+      start = forwardPrompt(p, prompt !== null && !decidedPreToolUse(result))
     } catch {
       // the local dialog is unaffected
     }
-    return next(e)
+    if (start === null || prompt === null || !ops) return result
+    // The shapes the probe proved (DEC-9): a question answer is allow + updatedInput.answers; a plan reject is a deny
+    // carrying the note; a plan approve never comes from the web (the race returns null, the native dialog decides).
+    const decision = await ops.raceRaised(start, next.signal, prompt, null)
+    if (decision?.kind === 'answer') return { allow: true, updatedInput: { ...input, answers: decision.answers } }
+    if (decision?.kind === 'deny') return { deny: decision.message }
+    return result
   })
 
   on('classic.Notification', async ($, e, next) => {
@@ -2730,18 +3119,24 @@ export const register: Register = (on, options) => {
   })
 
   // A tool starting to run means its prompt was answered in the terminal (allowed, or the question / plan dialog
-  // answered): withdraw it now rather than at completion, so a long tool never leaves it open (AC-34). Matched by
+  // answered): close it now rather than at completion, so a long tool never leaves it open (AC-34), as the terminal's
+  // allow (`prompt resolve --decision allow` when the CLI has session-prompt-resolve, DEV-295 AC-20). Matched by
   // tool, input hash and agent for a permission (H8), by tool_use_id for a question or plan. Costs nothing while no
   // prompt is open.
   on('tool.run', ($, e, next) => {
     try {
-      if (prompts.hasOpen()) {
+      if (waitingOnPermission || prompts.hasOpen()) {
         const raw = e as unknown as { tool?: unknown; tool_use_id?: unknown; agentId?: unknown }
+        const agentId = typeof raw.agentId === 'string' && raw.agentId ? raw.agentId : null
         if (typeof raw.tool === 'string') {
+          // Settle detection's guard: a run of the prompt's tool on its loop (hash match or not) is never read as a deny.
+          const runKey = toolRunKey(agentId, raw.tool)
+          toolRuns.set(runKey, (toolRuns.get(runKey) ?? 0) + 1)
+          // DEV-295 F1: once the session left the permission wait, the only open permission of this tool and loop is
+          // allowed by this run even when the host's input differs from the request's (prompts.ts toolRan).
           forwardWithdrawals(prompts.toolRan(
-            raw.tool, () => hashOf(canonicalJson(envelopeInput(e))),
-            typeof raw.agentId === 'string' && raw.agentId ? raw.agentId : null,
-            typeof raw.tool_use_id === 'string' && raw.tool_use_id ? raw.tool_use_id : null))
+            raw.tool, () => hashOf(canonicalJson(envelopeInput(e))), agentId,
+            typeof raw.tool_use_id === 'string' && raw.tool_use_id ? raw.tool_use_id : null, !waitingOnPermission))
         }
       }
     } catch {
@@ -2759,16 +3154,76 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  // Esc / Ctrl+C, or a permission denied in the terminal (which is a local answer).
+  // Esc / Ctrl+C, or a permission denied in the terminal (which is a local answer). A denial is recorded as the
+  // terminal's deny only when exactly one main-loop permission prompt is open (AC-20, G-26); otherwise every open prompt
+  // is withdrawn answered_locally, as before.
   on('classic.Interrupt', async ($, e, next) => {
     try {
       learnSessionId(e)
-      const reason = (e as { reason?: unknown }).reason === 'permission_denied' ? 'answered_locally' : 'aborted'
-      forwardWithdrawals(prompts.everything(reason))
+      const denied = (e as { reason?: unknown }).reason === 'permission_denied'
+      forwardWithdrawals(denied ? prompts.permissionDenied() : prompts.everything('aborted'))
     } catch {
       // observed only
     }
     return next(e)
+  })
+
+  // ---- terminal outcomes and classification facts (DEV-295 phase 6, DEC-11): observe only -----------------------
+  //
+  // None of these hooks changes a result or waits on a devorch child: they record what the host decided, so a forwarded
+  // prompt carries a truthful managedRule and closes with the terminal's own allow or deny.
+
+  // The verdict chain's answer for a call: an `ask` is kept (CheckLedger), so the PermissionRequest that follows finds
+  // its rule, ceiling and asker (the PermissionRequest payload has no rule source).
+  on('tool.check', async ($, e, next) => {
+    const result = await next(e)
+    try {
+      const facts = checkFactsOf(result)
+      const raw = e as unknown as { tool?: unknown; input?: unknown; agentId?: unknown; tool_use_id?: unknown }
+      // Only a real call can raise a prompt: a `$.tool.check` query has no tool_use_id.
+      if (facts !== null && facts.decision === 'ask' && typeof raw.tool === 'string' && typeof raw.tool_use_id === 'string') {
+        checks.note(raw.tool, typeof raw.agentId === 'string' && raw.agentId ? raw.agentId : null, raw.input ?? null, facts)
+      }
+    } catch {
+      // the verdict stands whatever happens here
+    }
+    return result
+  })
+
+  // Settle detection (DEC-11): when the session stops waiting on a permission prompt and the one permission prompt that
+  // was open (of any loop) does not reach tool.run within PERMISSION_SETTLE_MS, the person said no (a native No raises no
+  // PermissionDenied). An allow reaches tool.run first and closes the prompt as allow, so the timer finds nothing. The
+  // timer runs on the session's `$` (ops.permissionWaitEnded), not this hook's.
+  on('session.state', ($, e, next) => {
+    try {
+      const waiting = e.status === 'waiting' && e.waitingFor === 'permission prompt'
+      const ended = waitingOnPermission && !waiting
+      waitingOnPermission = waiting
+      // Without the CLI's resolve feature a denial has nowhere to go: the prompt closes as before (turn end, interrupt).
+      if (ended && cli.features.includes(SESSION_PROMPT_RESOLVE_FEATURE)) ops?.permissionWaitEnded()
+    } catch {
+      // observed only
+    }
+    return next(e)
+  })
+
+  // The call's final result (DEC-11 B1 (c)): a refusal of a call whose main-loop permission prompt is open, matched by
+  // tool and input, means the person answered No. A native No resolves the outermost call with `isError` and no `deny`
+  // member (probe R, DEV-295 F2), so either counts; a call that ran was already closed as allow by tool.run. The result
+  // is passed on unchanged.
+  on('tool.call', async ($, e, next) => {
+    const result = await next(e)
+    try {
+      const raw = e as unknown as { tool?: unknown; agentId?: unknown }
+      const refused = refusedResult(result)
+      if (refused && typeof raw.tool === 'string' && cli.features.includes(SESSION_PROMPT_RESOLVE_FEATURE) && prompts.hasMainPermission(raw.tool)) {
+        forwardWithdrawals(prompts.toolDenied(raw.tool, () => hashOf(canonicalJson(envelopeInput(e))),
+          typeof raw.agentId === 'string' && raw.agentId ? raw.agentId : null))
+      }
+    } catch {
+      // the call's result stands whatever happens here
+    }
+    return result
   })
 
   on('classic.Stop', async ($, e, next) => {
@@ -2779,6 +3234,29 @@ export const register: Register = (on, options) => {
       // observed only
     }
     return next(e)
+  })
+
+  // ---- the race's pane (DEV-295 phase 7) ------------------------------------------------------------------------
+  //
+  // The pane race.ts opens (paneView): a line or two and one button per choice, stacked so a narrow terminal never cuts
+  // one off. A press closes the pane with its value, which the race's waiting open receives. Literal id, so the host
+  // sees the matcher statically (it equals race.ts PANE_ID).
+  on('ui.render', { component: 'Pane', requestId: 'devorch-prompt' }, async ($, e, next) => {
+    const view = paneView
+    if (!view) return next(e)
+    const { Box, Text, Button } = $.ui.resolve(e)
+    return Box({
+      flexDirection: 'column',
+      children: [
+        ...view.lines.map((line, i) => Text({ key: `line${i}`, wrap: 'truncate-end', ...(i > 0 ? { dimColor: true } : {}), children: line })),
+        ...view.buttons.map((b, i) => Button({
+          key: b.value,
+          ...(i === 0 ? { variant: 'primary' } : {}),
+          onPress: () => void $.ui.close({ id: 'devorch-prompt', value: b.value }).catch(() => {}),
+          children: b.label,
+        })),
+      ],
+    })
   })
 
   // ---- the generic event hook for other plugins (D9, AC-3): subscribe and read only ------------------------------

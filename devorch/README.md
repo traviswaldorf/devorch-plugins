@@ -264,10 +264,11 @@ and a waiting notification such as "Claude is waiting for your input" (`notice`)
     question,plan,elicitation,notice`, or `DEVORCH_PROMPTS_KINDS`) keeps permission requests local and still forwards
     the rest; leave out any other kind the same way. An explicit list replaces the default.
 
-- **Forward-only for now.** The prompt is still answered in the terminal; the platform row is for visibility and offers
+- **Forward-only by default.** The prompt is answered in the terminal; the platform row is for visibility and offers
   only Dismiss. The mod never holds or delays a prompt: it returns Claude's own result at once and raises the row in the
   background. With forwarding off, nothing watched, the platform unreachable or a CLI without the `session-prompt`
-  feature, prompts behave exactly as without the mod.
+  feature, prompts behave exactly as without the mod. Answering from the web is a separate, server-controlled mode
+  (below).
 - **Withdrawn when it goes away.** Answering in the terminal (the tool starts), a new prompt you type, the turn ending
   or being aborted, Stop and the session ending each withdraw the row, with the reason. A reload of the mod withdraws
   whatever the previous load left open, and a `/clear` or `/resume` withdraws what the previous session raised. A raise
@@ -278,6 +279,41 @@ and a waiting notification such as "Claude is waiting for your input" (`notice`)
 - **No prompt text on this machine's surfaces.** The prompt travels only on `devorch prompt raise`'s standard input,
   where the CLI redacts secrets and caps sizes before sending it; argv, toasts, the status line and `companion.log`
   carry kinds, ids and exit codes only.
+
+### Answering a forwarded prompt from the web (answer mode)
+
+Answer mode lets the person whose session raised a prompt answer it from the Questions screen while the terminal keeps
+the last word. It is off unless the platform turns it on.
+
+- **The switch is on the server.** `Sdlc:SessionPrompts:AnswerBack` (default `false`) is published to clients as the
+  org setting `sessionPrompts.answerBack` (`devorch controls get --json`, `org` member). With it off, every prompt is
+  stored `inform` (Dismiss only) and no prompt hook ever waits. With it on, the mod asks for answer mode only for a
+  main-loop permission request, AskUserQuestion or plan approval that no rule or lower hook decided, and only with a
+  CLI whose `devorch version --json` lists `session-prompt-resolve` (devorch CLI 0.71.0 or later). Then the hook waits
+  for the raise for at most `min(prompts.raiseTimeoutMs, 3 s)` plus the CLI's start; a raise that comes back later is
+  withdrawn (`no_race`).
+- **The server decides, fail-closed.** The mod's request is only a request: the server stores `inform` unless every
+  rule holds (see "Terminal-only prompts"), and the mod races only a prompt the server stored as `answer`.
+- **Only the raiser, allow once only.** Only the user whose session raised the prompt can answer it (a CLI, MCP or
+  PAT caller gets 403). A permission answer is Allow once or Deny (with an optional note); there is no always-allow and
+  no rule change from the web. A question takes its answers; a plan can only be rejected (with a note) from the web,
+  approval stays in the terminal.
+- **The terminal wins.** While the row is open the mod shows a small pane next to Claude's own dialog (a permission:
+  Allow once / Deny / Answer in the full dialog; a plan: Reject / Answer in the full dialog, never an approve, since
+  approving a plan also picks the session's mode and only Claude's own dialog offers that), and one `devorch prompt
+  wait` child reads the row. The pane does not take the keyboard: Claude's own dialog keeps the keys, and the pane
+  takes a click. Whatever answers first decides: a press in the pane or Claude's own dialog is recorded with `devorch
+  prompt resolve` and closes the web row (resolved from the terminal; a late web answer gets 409). An answer in
+  Claude's own dialog is read from what follows it: the tool starting is an allow, the wait ending with no run (or the
+  call coming back refused) is a deny. A web answer closes the pane and applies (a deny tells Claude who denied it and
+  the note). If a pane press lands after a web answer committed, the more restrictive of the
+  two applies (deny beats allow). "Answer in the full dialog", Escape, a pane the terminal cannot draw (a narrow
+  window), an aborted turn, the session ending, an expired or withdrawn row, any failure of the platform or the CLI and
+  any error in the mod all leave the prompt to Claude's own dialog. No path allows anything on its own.
+- **Terminal-only prompts.** These are forwarded `inform` (Dismiss only) and can never be answered from the web:
+  writes to secret files (the web sees the path only), a prompt whose input or plan was cut to size, subagent prompts,
+  MCP elicitations, prompts an organization-managed rule asks about (or that the mod cannot prove no managed rule
+  asks about), and prompts that would change permission rules or settings files.
 
 ## Wake modes
 
@@ -575,7 +611,16 @@ together, and run both checks. CI is paused, so nothing runs them for you.
   toolName?, toolInput?, payload}` (payload v1, `answer_mode: inform`) is piped, never in argv; prints `{taskId,
   status, created}`. Any non-zero exit leaves the prompt local only. Used only when `features` lists `session-prompt`.
 - `devorch prompt withdraw <taskId> --reason <reason> --json` and `devorch prompt withdraw --session <sessionId>
-  --reason <reason> --json`: reasons `answered_locally`, `turn_complete`, `aborted`, `stop`, `session_end`, `reload`.
+  --reason <reason> --json`: reasons `answered_locally`, `turn_complete`, `aborted`, `stop`, `session_end`, `reload`,
+  and in answer mode `full_dialog`, `no_pane`, `no_race`.
+- `devorch prompt resolve <taskId> --decision allow|deny --json --base-url <url>` (feature `session-prompt-resolve`):
+  the terminal's own decision. Exit 0 recorded (or already closed), 3 with `{status, disposition}` when the web
+  answered first, 69 unreachable (retried at 2, 10 and 30 s), 64, 66 and 77 final.
+- `devorch prompt wait <taskId> --seconds <n> --json --base-url <url>` (answer mode only): `{taskId, status,
+  disposition, result, answeredBy, reason}`. Exit 0 answered, 3 withdrawn or resolved, 4 expired, 5 gone, 6 still open
+  (the mod starts another).
+- `devorch controls get --json --base-url <url>`: the mod reads `org["sessionPrompts.answerBack"]` (`"true"` turns
+  answer mode on; anything else, or no answer, is off), at most every 5 minutes.
 - `devorch work-item watch <slug|id> [--since <token>] [--transport realtime|longpoll] [--base-url <url>]`: one
   `work-item.position` envelope per line whenever the current run's position moves or the current run changes
   (`data.runChanged`). It does not end when a run ends. Exit 0 after the archived line, 66 not found or deleted, 77

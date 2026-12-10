@@ -15,8 +15,8 @@ import {
 } from './core.ts'
 import type { SlugState, ViewToggles } from './status-compose.ts'
 import {
-  UNRESOLVED_PROMPT_SETTINGS, WITHDRAW_REASONS, isSessionId, isTaskId, promptSettingsFrom,
-  type PromptSettings, type WithdrawReason,
+  RESOLVE_DECISIONS, UNRESOLVED_PROMPT_SETTINGS, WITHDRAW_REASONS, isSessionId, isTaskId, promptSettingsFrom,
+  type PromptSettings, type ResolveDecision, type WithdrawReason,
 } from './prompts.ts'
 
 // ---- the CLI's argv language (R12: the one knowledge coupling between mod and CLI) --------------------------
@@ -44,6 +44,10 @@ export const CLI_OPTIONS = {
   'prompt raise': ['--stdin', '--json', '--base-url'],
   'prompt wait': ['--since', '--seconds', '--json', '--base-url'],
   'prompt withdraw': ['--session', '--reason', '--json', '--base-url'],
+  // DEV-295: the terminal's own decision on a forwarded prompt, behind the CLI's session-prompt-resolve feature.
+  'prompt resolve': ['--decision', '--json', '--base-url'],
+  // DEV-295 phase 7: the org's client-visible settings (sessionPrompts.answerBack gates the web-answer race).
+  'controls get': ['--json', '--base-url'],
   // DEV-168 AC-19: the handshake passes the settings layers too, so version reports the transport the child uses.
   version: ['--json', '--settings-from', '--plugin-option'],
   'config get': ['--json', '--settings-from', '--plugin-option'],
@@ -168,6 +172,20 @@ export function promptWithdrawArgv(exe: string, taskId: string, reason: Withdraw
   return [exe, 'prompt', 'withdraw', taskId, '--reason', reason, '--json', '--base-url', baseUrl]
 }
 
+/** `devorch prompt resolve <taskId> --decision allow|deny --json --base-url <url>`: the terminal's own decision. */
+export function promptResolveArgv(exe: string, taskId: string, decision: ResolveDecision, baseUrl: string): string[] {
+  if (!isTaskId(taskId)) throw new Error('not a task id')
+  if (!isBaseUrl(baseUrl)) throw new Error('invalid base URL')
+  if (!(RESOLVE_DECISIONS as readonly string[]).includes(decision)) throw new Error('invalid decision')
+  return [exe, 'prompt', 'resolve', taskId, '--decision', decision, '--json', '--base-url', baseUrl]
+}
+
+/** `devorch controls get --json --base-url <url>`: the capability controls (cached by the CLI about 5 minutes). */
+export function controlsArgv(exe: string, baseUrl: string): string[] {
+  if (!isBaseUrl(baseUrl)) throw new Error('invalid base URL')
+  return [exe, 'controls', 'get', '--json', '--base-url', baseUrl]
+}
+
 /** `devorch prompt withdraw --session <sessionId> --reason <reason> --json --base-url <url>`: every open prompt this
  * user raised in the Claude session (session.start after a reload, session.end). */
 export function promptWithdrawSessionArgv(exe: string, sessionId: string, reason: WithdrawReason, baseUrl: string): string[] {
@@ -192,7 +210,7 @@ export function versionArgv(exe: string, projectDir?: string, options?: Record<s
 /** The command (`run watch`, `version`, ...) and the options an argv uses, for the contract test. */
 export function optionsOf(argv: readonly string[]): { command: string; options: string[] } {
   const words = argv.slice(1)
-  const grouped = ['run', 'blocker', 'mcp', 'config', 'work-item', 'prompt']
+  const grouped = ['run', 'blocker', 'mcp', 'config', 'work-item', 'prompt', 'controls']
   const command = grouped.includes(words[0] ?? '') ? `${words[0]} ${words[1]}` : (words[0] ?? '')
   return { command, options: words.filter((w) => w.startsWith('--')) }
 }
