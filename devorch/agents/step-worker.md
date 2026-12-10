@@ -104,12 +104,14 @@ Example bodies (each is accepted for its kind; pinned by the backend's golden co
   return `blocked` with a `human_task` blocker and a `runbook`: `prerequisites`, ordered `steps` with exact
   `command`s, `doneWhen` and `reportFormat` (what to paste back). Keep `question` to the one-sentence ask. A
   `human_task` without steps is rejected. Commands never contain secret values; name the env var or file instead.
-- A `BQ`/`TQ` blocker may carry one optional `contextDeliverable` (`context_deliverable` on `upsert_question`) when
-  the step prompt includes the context-deliverable guidance and a picture beats prose. Never return `blocked` for lack
-  of a connector to make one: attach nothing instead. Keep html under about 100 KB and send it through `raise_blocker`,
-  not the result blocker, so this result does not relay the page. Retry without it after 422
-  `context_deliverable_not_allowed`; after 503 `save_interrupted`, re-read `currentBlockers` before raising again.
-  Never put secrets, credentials, tokens or personal data in it.
+- A `BQ`/`TQ` blocker, a recorded question and a recorded decision may carry one `contextDeliverable`
+  (`context_deliverable` on `upsert_question`). Attach it as the step prompt's decision-context table says for each
+  type: `on` = attach, or send `contextSkip` with a reason; `allowed` = your judgment; `off` = never, the door refuses
+  it. No table in the prompt means attach nothing. Without artifact tools, write one self-contained html page; if you
+  can do neither, send `contextSkip` with reason `no_tools`. Never return `blocked` for lack of a connector to make one.
+  Keep html under about 100 KB and send it through `raise_blocker`, not the result blocker, so this result does not
+  relay the page. Retry without it after 422 `context_deliverable_not_allowed`; after 503 `save_interrupted`, re-read
+  `currentBlockers` before raising again. Never put secrets, credentials, tokens or personal data in it.
 
 ## Storing slot outputs
 
